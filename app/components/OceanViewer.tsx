@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import dynamic from "next/dynamic";
 import type { MapViewState } from "@deck.gl/core";
 import ControlBar from "./ControlBar";
@@ -41,12 +41,20 @@ export interface ProbePoint {
   lat: number;
 }
 
+// Bumping `nonce` (rather than just comparing lon/lat) lets the same
+// coordinates be requested twice in a row and still trigger the map to
+// re-pan / reopen the popup each time.
+export interface GoToRequest extends ProbePoint {
+  nonce: number;
+}
+
 export interface AppState {
   layers: LayerState;
   depth: DepthLevel;
   timeIndex: number;
   availableTimes: string[];
   probePoint: ProbePoint | null;
+  hoverPoint: ProbePoint | null;
   particlesEnabled: boolean;
   particleSpeed: number;
   modelRunTime: string | null;
@@ -63,6 +71,7 @@ const INITIAL_STATE: AppState = {
   timeIndex: 0,
   availableTimes: [],
   probePoint: null,
+  hoverPoint: null,
   particlesEnabled: true,
   particleSpeed: 1,
   modelRunTime: null,
@@ -81,6 +90,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
     datasetName: string;
     available: boolean;
   } | null>(null);
+  const [goToRequest, setGoToRequest] = useState<GoToRequest | null>(null);
+  const goToNonceRef = useRef(0);
 
   // The timeline comes straight from the Zarr dataset's own `time` axis
   // (reported up by ZarrMapPanel once it loads coordinates) rather than a
@@ -137,6 +148,16 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
     (p: ProbePoint | null) => setState((s) => ({ ...s, probePoint: p })),
     []
   );
+
+  const setHoverPoint = useCallback(
+    (p: ProbePoint | null) => setState((s) => ({ ...s, hoverPoint: p })),
+    []
+  );
+
+  const goToLocation = useCallback((lon: number, lat: number) => {
+    goToNonceRef.current += 1;
+    setGoToRequest({ lon, lat, nonce: goToNonceRef.current });
+  }, []);
 
   const setParticlesEnabled = useCallback(
     (enabled: boolean) => setState((s) => ({ ...s, particlesEnabled: enabled })),
@@ -207,6 +228,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
               currentTime={currentTime}
               probePoint={state.probePoint}
               onProbePointChange={setProbePoint}
+              onHoverPointChange={setHoverPoint}
+              goToRequest={goToRequest}
               particlesEnabled={state.particlesEnabled}
               particleSpeed={state.particleSpeed}
               onModelRunTimeChange={setModelRunTime}
@@ -222,10 +245,12 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
             <BottomPanel
               layers={state.layers}
               probePoint={state.probePoint}
+              hoverPoint={state.hoverPoint}
               depth={state.depth}
               currentTime={currentTime}
               availableTimes={state.availableTimes}
               datasetName={datasetName}
+              onGoToLocation={goToLocation}
             />
           )}
         </div>
