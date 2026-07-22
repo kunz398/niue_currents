@@ -6,7 +6,7 @@ import Map, { type MapRef } from "react-map-gl/maplibre";
 import { DeckGL } from "@deck.gl/react";
 import { BitmapLayer, ScatterplotLayer } from "@deck.gl/layers";
 import type { MapViewState } from "@deck.gl/core";
-import type { DepthLevel, LayerState, ProbePoint } from "./OceanViewer";
+import type { DepthLevel, GoToRequest, LayerState, ProbePoint } from "./OceanViewer";
 import {
   CROCO_DATASET,
   loadDepthLevels,
@@ -142,6 +142,8 @@ interface Props {
   currentTime: string | null;
   probePoint: ProbePoint | null;
   onProbePointChange: (p: ProbePoint | null) => void;
+  onHoverPointChange?: (p: ProbePoint | null) => void;
+  goToRequest?: GoToRequest | null;
   particlesEnabled: boolean;
   particleSpeed: number;
   onModelRunTimeChange?: (iso: string | null) => void;
@@ -161,6 +163,8 @@ export default function ZarrMapPanel({
   currentTime,
   probePoint,
   onProbePointChange,
+  onHoverPointChange,
+  goToRequest,
   particlesEnabled,
   particleSpeed,
   onModelRunTimeChange,
@@ -556,10 +560,11 @@ export default function ZarrMapPanel({
     [probePoint, viewState.longitude]
   );
 
-  const handleMapClick = useCallback(
-    (info: { coordinate?: number[] | null }) => {
-      if (!info.coordinate) return;
-      const [lon, lat] = info.coordinate;
+  // Shared by clicking the map and by submitting a typed lon/lat in the
+  // bottom bar — both should drop the probe marker and open the same value
+  // popup at that point.
+  const applyProbe = useCallback(
+    (lon: number, lat: number) => {
       onProbePointChange({ lon, lat });
 
       const grid = rasterGridRef.current;
@@ -577,6 +582,43 @@ export default function ZarrMapPanel({
       setValuePopup({ lon, lat, value });
     },
     [onProbePointChange, coords]
+  );
+
+  const handleMapClick = useCallback(
+    (info: { coordinate?: number[] | null }) => {
+      if (!info.coordinate) return;
+      const [lon, lat] = info.coordinate;
+      applyProbe(lon, lat);
+    },
+    [applyProbe]
+  );
+
+  // Triggered by the "go to coordinates" form in the bottom bar: pan the
+  // camera there and open the same popup a click would, without disturbing
+  // the current zoom/pitch/bearing.
+  useEffect(() => {
+    if (!goToRequest) return;
+    const { lon, lat } = goToRequest;
+    setViewState((vs) => ({ ...vs, longitude: lon, latitude: lat }));
+    applyProbe(lon, lat);
+    // Only re-run when a new request comes in (nonce changes) — applyProbe
+    // itself changes identity as coords/probe state update, and re-running
+    // this effect then would silently re-jump the camera to a stale request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [goToRequest]);
+
+  // deck.gl still fires onHover on pointerleave (with x/y forced to -1) rather
+  // than omitting the callback, and getEmptyPickingInfo unprojects that (-1,-1)
+  // pixel into a bogus-but-defined coordinate. Ignore that case entirely so the
+  // readout keeps showing the last real position instead of blanking out when
+  // the cursor leaves the map.
+  const handleMapHover = useCallback(
+    (info: { coordinate?: number[] | null; x: number; y: number }) => {
+      if (!info.coordinate || info.x < 0 || info.y < 0) return;
+      const [lon, lat] = info.coordinate;
+      onHoverPointChange?.({ lon, lat });
+    },
+    [onHoverPointChange]
   );
 
   const handleZoomIn = useCallback(
@@ -635,6 +677,7 @@ export default function ZarrMapPanel({
           setViewState(vs as MapViewState)
         }
         onClick={handleMapClick}
+        onHover={handleMapHover}
         style={{ position: "absolute", inset: "0" }}
       >
         <Map
@@ -648,7 +691,10 @@ export default function ZarrMapPanel({
 
       {valuePopup && activeLegend && popupScreenPos && (
         <div
-          className="absolute z-20 -translate-x-1/2 pointer-events-none"
+          // The flow-particle canvas (mounted below) is forced to z-index:10000
+          // to clear deck.gl's own canvas, which lives outside this stacking
+          // context — every other overlay here has to clear that same bar.
+          className="absolute z-[10010] -translate-x-1/2 pointer-events-none"
           style={{ left: popupScreenPos.x, top: popupScreenPos.y - 14 }}
         >
           <div className="-translate-y-full bg-[#1a1f2e] border border-[#2d3748] rounded-lg px-3 py-2 shadow-lg pointer-events-auto relative min-w-[7rem]">
@@ -663,6 +709,9 @@ export default function ZarrMapPanel({
             <p className="text-[11px] text-slate-300">
               {valuePopup.value !== null ? valuePopup.value.toFixed(2) : "No data"}
             </p>
+            <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+              {`${Math.abs(valuePopup.lat).toFixed(4)}°${valuePopup.lat >= 0 ? "N" : "S"}, ${Math.abs(valuePopup.lon).toFixed(4)}°${valuePopup.lon >= 0 ? "E" : "W"}`}
+            </p>
           </div>
         </div>
       )}
@@ -675,7 +724,7 @@ export default function ZarrMapPanel({
 
       {/* Legend colorbar — for the single active raster layer */}
       {activeLegend && (
-        <div className="absolute bottom-4 left-4 pointer-events-none select-none">
+        <div className="absolute bottom-4 left-4 z-[10010] pointer-events-none select-none">
           <div className="bg-[#1a1f2e]/90 rounded-lg px-3 py-2 border border-[#2d3748]">
             <p className="text-[11px] text-slate-300 mb-1.5 font-medium">{activeLegend.label}</p>
             <div className="h-3 w-44 rounded" style={{ background: legendGradient ?? undefined }} />
@@ -688,7 +737,7 @@ export default function ZarrMapPanel({
       )}
 
       {/* Basemap switcher — top right */}
-      <div className="absolute top-3 right-3 z-10">
+      <div className="absolute top-3 right-3 z-[10010]">
         <button
           onClick={() => setShowBasemapPicker((v) => !v)}
           className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1a1f2e]/90 border border-[#2d3748] rounded-lg text-[11px] text-slate-300 hover:bg-[#2d3748] transition-colors"
@@ -720,7 +769,7 @@ export default function ZarrMapPanel({
       </div>
 
       {/* Zoom + 3D controls */}
-      <div className="absolute right-3 top-1/2 -translate-y-1/2 flex flex-col gap-1">
+      <div className="absolute right-3 top-1/2 -translate-y-1/2 z-[10010] flex flex-col gap-1">
         <button
           onClick={handleZoomIn}
           className="w-9 h-9 bg-[#1a1f2e]/90 border border-[#2d3748] rounded text-slate-200 text-lg font-light flex items-center justify-center hover:bg-[#2d3748] transition-colors"
