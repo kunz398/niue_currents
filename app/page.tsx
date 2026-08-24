@@ -11,7 +11,7 @@ const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
 export default function Home() {
   return (
-    <main className="relative flex h-full flex-1 items-center justify-center overflow-hidden px-6">
+    <main className="relative flex h-full flex-1 items-start justify-center overflow-y-auto px-4 py-8 sm:items-center sm:overflow-hidden sm:px-6 sm:py-0">
       <Image
         src={`${basePath}/bg.png`}
         alt=""
@@ -54,10 +54,10 @@ export default function Home() {
           Select a location to explore forecasts
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-8">
-          <Link 
+        <div className="flex w-full flex-wrap items-center justify-center gap-6 sm:gap-8">
+          <Link
             href="/niue-current"
-            className="w-[300px] rounded-3xl border border-white/10 bg-[#0a142d]/55 p-8 backdrop-blur-xl transition hover:-translate-y-2 hover:border-[#2f9fff] hover:shadow-[0_0_30px_rgba(47,159,255,0.25)]"
+            className="w-full max-w-[300px] rounded-3xl border border-white/10 bg-[#0a142d]/55 p-6 sm:p-8 backdrop-blur-xl transition hover:-translate-y-2 hover:border-[#2f9fff] hover:shadow-[0_0_30px_rgba(47,159,255,0.25)]"
           >
             <Image
               src={`${basePath}/NIU.png`}
@@ -71,7 +71,7 @@ export default function Home() {
           </Link>
           <Link
             href="/tuv-current"
-            className="w-[300px] rounded-3xl border border-white/10 bg-[#0a142d]/55 p-8 backdrop-blur-xl transition hover:-translate-y-2 hover:border-[#2f9fff] hover:shadow-[0_0_30px_rgba(47,159,255,0.25)]"
+            className="w-full max-w-[300px] rounded-3xl border border-white/10 bg-[#0a142d]/55 p-6 sm:p-8 backdrop-blur-xl transition hover:-translate-y-2 hover:border-[#2f9fff] hover:shadow-[0_0_30px_rgba(47,159,255,0.25)]"
           >
             <Image
               src={`${basePath}/TUV.png`}
@@ -85,7 +85,7 @@ export default function Home() {
           </Link>
         </div>
 
-        <div className="mt-20 text-base tracking-wide text-[#6f87a8]">
+        <div className="mt-10 sm:mt-20 text-base tracking-wide text-[#6f87a8]">
           Understand. Predict. Protect.
         </div>
       </div>

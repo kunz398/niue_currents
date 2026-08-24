@@ -15,7 +15,13 @@ interface Props {
   availableTimes: string[];
   datasetName?: string;
   onGoToLocation?: (lon: number, lat: number) => void;
+  // Controls the collapsible bottom sheet below the `md` breakpoint — on
+  // desktop the chart strip is always shown and these are ignored.
+  mobileOpen?: boolean;
+  onMobileOpenChange?: (open: boolean) => void;
 }
+
+type MobileTab = "depth" | "time" | "ts";
 
 function formatCoord(p: ProbePoint | null): string {
   if (!p) return "";
@@ -47,10 +53,13 @@ export default function BottomPanel({
   availableTimes,
   datasetName,
   onGoToLocation,
+  mobileOpen = false,
+  onMobileOpenChange,
 }: Props) {
   const [editing, setEditing] = useState(false);
   const [editLat, setEditLat] = useState("");
   const [editLon, setEditLon] = useState("");
+  const [mobileTab, setMobileTab] = useState<MobileTab>("depth");
 
   const startEditing = () => {
     const base = hoverPoint ?? probePoint;
@@ -131,16 +140,46 @@ export default function BottomPanel({
     </div>
   );
 
+  // Handle bar — mobile only. Tapping it opens/closes the bottom sheet so
+  // the map keeps most of the screen by default on phones.
+  const mobileHandle = (
+    <button
+      type="button"
+      onClick={() => onMobileOpenChange?.(!mobileOpen)}
+      aria-expanded={mobileOpen}
+      className="md:hidden flex items-center justify-center gap-2 h-9 shrink-0 text-slate-400 hover:text-slate-200"
+    >
+      <span className="w-8 h-1 rounded-full bg-slate-600" />
+      <span className="text-[10px] uppercase tracking-widest">{mobileOpen ? "Hide charts" : "Charts"}</span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        className={`w-3 h-3 transition-transform ${mobileOpen ? "rotate-180" : ""}`}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      >
+        <polyline points="6,9 12,15 18,9" />
+      </svg>
+    </button>
+  );
+
+  const sheetHeightClass = mobileOpen ? "h-64 md:h-56" : "h-9 md:h-56";
+
   if (layers.seaSurfaceHeight) {
     return (
-      <div className="h-56 shrink-0 bg-[#0f1117] border-t border-[#2d3748] flex flex-col">
-        {coordBar}
-        <div className="flex flex-1 min-h-0 items-center justify-center px-6 text-center">
-          <div>
-            <p className="text-[10px] font-semibold tracking-widest text-slate-500 uppercase">
-              Sea Surface Height
-            </p>
-            <p className="mt-2 text-sm text-slate-300">Depth-based charts are disabled for the zeta overlay.</p>
+      <div className={`shrink-0 bg-[#0f1117] border-t border-[#2d3748] flex flex-col transition-[height] duration-200 ${sheetHeightClass}`}>
+        {mobileHandle}
+        <div className={`${mobileOpen ? "flex" : "hidden"} md:flex flex-col flex-1 min-h-0`}>
+          {coordBar}
+          <div className="flex flex-1 min-h-0 items-center justify-center px-6 text-center">
+            <div>
+              <p className="text-[10px] font-semibold tracking-widest text-slate-500 uppercase">
+                Sea Surface Height
+              </p>
+              <p className="mt-2 text-sm text-slate-300">Depth-based charts are disabled for the zeta overlay.</p>
+            </div>
           </div>
         </div>
       </div>
@@ -173,72 +212,99 @@ export default function BottomPanel({
       ? "Surface velocity · 72h"
       : "Surface temp · 72h";
 
+  const TABS: { key: MobileTab; label: string }[] = [
+    { key: "depth", label: "Depth Profile" },
+    { key: "time", label: "Time Series" },
+    { key: "ts", label: "T-S Diagram" },
+  ];
 
   return (
-    <div className="h-56 shrink-0 bg-[#0f1117] border-t border-[#2d3748] flex flex-col">
-      {coordBar}
-      <div className="flex-1 min-h-0 grid grid-cols-3 divide-x divide-[#2d3748]">
-      {/* Depth Profile */}
-      <div className="flex flex-col min-h-0">
-        <div className="px-3 pt-2 pb-1 shrink-0">
-          <p className="text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
-            Depth Profile
-          </p>
-          <p className="text-xs font-medium text-slate-300">
-            {primaryLayer === "u" ? (
-              <><span style={{ color: "#ef4444" }}>U</span> &amp; <span style={{ color: "#60a5fa" }}>V</span> velocity vs depth</>
-            ) : depthSubtitle}
-          </p>
-        </div>
-        <div className="flex-1 min-h-0 overflow-hidden">
-          <DepthProfile
-            probePoint={probePoint}
-            currentTime={currentTime}
-            layer={layer}
-            label={label}
-            datasetName={datasetName}
-          />
-        </div>
-      </div>
+    <div className={`shrink-0 bg-[#0f1117] border-t border-[#2d3748] flex flex-col transition-[height] duration-200 ${sheetHeightClass}`}>
+      {mobileHandle}
+      <div className={`${mobileOpen ? "flex" : "hidden"} md:flex flex-col flex-1 min-h-0`}>
+        {coordBar}
 
-      {/* Time Series */}
-      <div className="flex flex-col min-h-0">
-        <div className="px-3 pt-2 pb-1 shrink-0">
-          <p className="text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
-            Time Series
-          </p>
-          <p className="text-xs font-medium text-slate-300">
-            {primaryLayer === "u" ? (
-              <><span style={{ color: "#ef4444" }}>U</span> &amp; <span style={{ color: "#60a5fa" }}>V</span> velocity · 72h</>
-            ) : timeSubtitle}
-          </p>
+        {/* Mobile tab switcher — desktop shows all three charts side by side instead */}
+        <div className="md:hidden flex shrink-0 gap-1 px-2 py-1.5 border-b border-[#2d3748]">
+          {TABS.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setMobileTab(tab.key)}
+              className={`flex-1 text-[10px] font-medium px-2 py-1 rounded-md transition-colors ${
+                mobileTab === tab.key
+                  ? "bg-white/10 text-white"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
-        <div className="flex-1 min-h-0 overflow-hidden">
-          <TimeSeries
-            probePoint={probePoint}
-            depth={depth}
-            availableTimes={availableTimes}
-            layer={layer}
-            label={label}
-            layer2={primaryLayer === "u" ? "v" : undefined}
-            label2={primaryLayer === "u" ? "V (m/s)" : undefined}
-            datasetName={datasetName}
-          />
-        </div>
-      </div>
 
-      {/* T-S Diagram */}
-      <div className="flex flex-col min-h-0">
-        <div className="px-3 pt-2 pb-1 shrink-0">
-          <p className="text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
-            T-S Diagram
-          </p>
-          <p className="text-xs font-medium text-slate-300">Water mass · all depths</p>
+        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-3 md:divide-x divide-[#2d3748]">
+          {/* Depth Profile */}
+          <div className={`${mobileTab === "depth" ? "flex" : "hidden"} md:flex flex-col min-h-0`}>
+            <div className="px-3 pt-2 pb-1 shrink-0">
+              <p className="hidden md:block text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
+                Depth Profile
+              </p>
+              <p className="text-xs font-medium text-slate-300">
+                {primaryLayer === "u" ? (
+                  <><span style={{ color: "#ef4444" }}>U</span> &amp; <span style={{ color: "#60a5fa" }}>V</span> velocity vs depth</>
+                ) : depthSubtitle}
+              </p>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <DepthProfile
+                probePoint={probePoint}
+                currentTime={currentTime}
+                layer={layer}
+                label={label}
+                datasetName={datasetName}
+              />
+            </div>
+          </div>
+
+          {/* Time Series */}
+          <div className={`${mobileTab === "time" ? "flex" : "hidden"} md:flex flex-col min-h-0`}>
+            <div className="px-3 pt-2 pb-1 shrink-0">
+              <p className="hidden md:block text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
+                Time Series
+              </p>
+              <p className="text-xs font-medium text-slate-300">
+                {primaryLayer === "u" ? (
+                  <><span style={{ color: "#ef4444" }}>U</span> &amp; <span style={{ color: "#60a5fa" }}>V</span> velocity · 72h</>
+                ) : timeSubtitle}
+              </p>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <TimeSeries
+                probePoint={probePoint}
+                depth={depth}
+                availableTimes={availableTimes}
+                layer={layer}
+                label={label}
+                layer2={primaryLayer === "u" ? "v" : undefined}
+                label2={primaryLayer === "u" ? "V (m/s)" : undefined}
+                datasetName={datasetName}
+              />
+            </div>
+          </div>
+
+          {/* T-S Diagram */}
+          <div className={`${mobileTab === "ts" ? "flex" : "hidden"} md:flex flex-col min-h-0`}>
+            <div className="px-3 pt-2 pb-1 shrink-0">
+              <p className="hidden md:block text-[9px] font-semibold tracking-widest text-slate-500 uppercase">
+                T-S Diagram
+              </p>
+              <p className="text-xs font-medium text-slate-300">Water mass · all depths</p>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <TSDiagram probePoint={probePoint} currentTime={currentTime} datasetName={datasetName} />
+            </div>
+          </div>
         </div>
-        <div className="flex-1 min-h-0 overflow-hidden">
-          <TSDiagram probePoint={probePoint} currentTime={currentTime} datasetName={datasetName} />
-        </div>
-      </div>
       </div>
     </div>
   );

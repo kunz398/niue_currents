@@ -724,10 +724,10 @@ export default function ZarrMapPanel({
 
       {/* Legend colorbar — for the single active raster layer */}
       {activeLegend && (
-        <div className="absolute bottom-4 left-4 z-[10010] pointer-events-none select-none">
-          <div className="bg-[#1a1f2e]/90 rounded-lg px-3 py-2 border border-[#2d3748]">
-            <p className="text-[11px] text-slate-300 mb-1.5 font-medium">{activeLegend.label}</p>
-            <div className="h-3 w-44 rounded" style={{ background: legendGradient ?? undefined }} />
+        <div className="absolute bottom-3 left-3 sm:bottom-4 sm:left-4 z-[10010] pointer-events-none select-none">
+          <div className="bg-[#1a1f2e]/90 rounded-lg px-2.5 py-1.5 sm:px-3 sm:py-2 border border-[#2d3748]">
+            <p className="text-[10px] sm:text-[11px] text-slate-300 mb-1 sm:mb-1.5 font-medium">{activeLegend.label}</p>
+            <div className="h-2.5 sm:h-3 w-28 sm:w-44 rounded" style={{ background: legendGradient ?? undefined }} />
             <div className="flex justify-between mt-1">
               <span className="text-[9px] text-slate-400">{legendMin !== undefined ? formatLegendValue(legendMin) : ""}</span>
               <span className="text-[9px] text-slate-400">{legendMax !== undefined ? formatLegendValue(legendMax) : ""}</span>
@@ -740,17 +740,17 @@ export default function ZarrMapPanel({
       <div className="absolute top-3 right-3 z-[10010]">
         <button
           onClick={() => setShowBasemapPicker((v) => !v)}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1a1f2e]/90 border border-[#2d3748] rounded-lg text-[11px] text-slate-300 hover:bg-[#2d3748] transition-colors"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 bg-[#1a1f2e]/90 border border-[#2d3748] rounded-lg text-[11px] text-slate-300 hover:bg-[#2d3748] transition-colors"
         >
           <svg xmlns="http://www.w3.org/2000/svg" className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <polygon points="3,6 9,3 15,6 21,3 21,18 15,21 9,18 3,21" />
             <line x1="9" y1="3" x2="9" y2="18" />
             <line x1="15" y1="6" x2="15" y2="21" />
           </svg>
-          {BASEMAPS.find((b) => b.key === basemap)!.label}
+          <span className="hidden sm:inline">{BASEMAPS.find((b) => b.key === basemap)!.label}</span>
         </button>
         {showBasemapPicker && (
-          <div className="absolute right-0 mt-1 w-44 bg-[#1a1f2e] border border-[#2d3748] rounded-lg overflow-hidden shadow-lg">
+          <div className="absolute right-0 mt-1 w-40 sm:w-44 bg-[#1a1f2e] border border-[#2d3748] rounded-lg overflow-hidden shadow-lg">
             {BASEMAPS.map((b) => (
               <button
                 key={b.key}

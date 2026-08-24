@@ -92,6 +92,12 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
   } | null>(null);
   const [goToRequest, setGoToRequest] = useState<GoToRequest | null>(null);
   const goToNonceRef = useRef(0);
+  // Layers panel becomes a slide-in drawer below the `md` breakpoint (see
+  // LayersPanel) — closed by default so the map gets full width on phones.
+  const [mobileLayersOpen, setMobileLayersOpen] = useState(false);
+  // Chart strip becomes a collapsible bottom sheet below `md` — starts
+  // closed so the map keeps most of the screen on phones.
+  const [mobileChartsOpen, setMobileChartsOpen] = useState(false);
 
   // The timeline comes straight from the Zarr dataset's own `time` axis
   // (reported up by ZarrMapPanel once it loads coordinates) rather than a
@@ -195,11 +201,11 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
   return (
     <div className="flex flex-col h-full bg-[#0f1117] text-slate-200 select-none">
       {/* Top control bar */}
-      <ControlBar title={title} />
+      <ControlBar title={title} onMenuClick={() => setMobileLayersOpen((v) => !v)} />
 
       {/* Main content area */}
-      <div className="flex flex-1 min-h-0">
-        {/* Left sidebar */}
+      <div className="flex flex-1 min-h-0 relative overflow-hidden">
+        {/* Left sidebar — fixed drawer on mobile, static column on desktop */}
         <LayersPanel
           layers={state.layers}
           depth={state.depth}
@@ -211,6 +217,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
           velocityParticlesAvailable={velocityParticlesAvailable}
           modelRunTime={state.modelRunTime}
           disabledLayers={disabledLayers}
+          isOpen={mobileLayersOpen}
+          onClose={() => setMobileLayersOpen(false)}
           onLayerToggle={setLayerToggle}
           onDepthChange={setDepth}
           onTimeIndexChange={setTimeIndex}
@@ -221,7 +229,7 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
         {/* Map + charts column */}
         <div className="flex flex-col flex-1 min-w-0">
           {/* Map */}
-          <div className="flex-1 relative">
+          <div className="flex-1 relative min-h-0">
             <ZarrMapPanel
               layers={state.layers}
               depth={state.depth}
@@ -240,7 +248,7 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
             />
           </div>
 
-          {/* Bottom chart panel */}
+          {/* Bottom chart panel — collapsible sheet on mobile, always-open strip on desktop */}
           {!state.layers.seaSurfaceHeight && (
             <BottomPanel
               layers={state.layers}
@@ -251,6 +259,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
               availableTimes={state.availableTimes}
               datasetName={datasetName}
               onGoToLocation={goToLocation}
+              mobileOpen={mobileChartsOpen}
+              onMobileOpenChange={setMobileChartsOpen}
             />
           )}
         </div>

@@ -22,6 +22,8 @@ interface Props {
   velocityParticlesAvailable?: boolean | null;
   modelRunTime?: string | null;
   disabledLayers?: (keyof LayerState)[];
+  isOpen?: boolean;
+  onClose?: () => void;
   onLayerToggle: (key: keyof LayerState, value: boolean) => void;
   onDepthChange: (d: DepthLevel) => void;
   onTimeIndexChange: (i: number) => void;
@@ -39,6 +41,8 @@ export default function LayersPanel({
   velocityParticlesAvailable,
   modelRunTime,
   disabledLayers,
+  isOpen = false,
+  onClose,
   onLayerToggle,
   onDepthChange,
   onTimeIndexChange,
@@ -46,7 +50,40 @@ export default function LayersPanel({
   onParticleSpeedChange,
 }: Props) {
   return (
-    <aside className="shrink-0 bg-[#1a1f2e] border-r border-[#2d3748] flex flex-col gap-6 p-4 overflow-y-auto" style={{ width: "max(320px, 16%)" }}>
+    <>
+      {/* Backdrop — mobile only, closes the drawer on tap.
+          z-index has to clear the map's own overlays (legend, basemap
+          picker, flow-particle canvas), which are pinned to z-[10010]
+          to sit above deck.gl's canvas — plain z-30/z-40 would leave the
+          drawer rendering underneath them since none of these are
+          confined to their own stacking context. */}
+      {isOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-[10015] bg-black/50"
+          onClick={onClose}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside
+        className={`absolute md:static inset-y-0 left-0 z-[10020] shrink-0 bg-[#1a1f2e] border-r border-[#2d3748] flex flex-col gap-6 p-4 overflow-y-auto
+          w-[85%] max-w-[320px] md:max-w-none md:w-[max(320px,16%)]
+          transition-transform duration-200 ease-in-out
+          ${isOpen ? "translate-x-0" : "-translate-x-full"} md:translate-x-0`}
+      >
+        {/* Close button — mobile only */}
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close layers menu"
+          className="md:hidden self-end -mr-2 -mt-2 p-1.5 rounded text-slate-400 hover:text-slate-200 hover:bg-white/10"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+
       {/* LAYERS */}
       <section>
         <div style={{ fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase", color: "rgba(255,255,255,0.28)", marginBottom: 10 }}>
@@ -221,6 +258,7 @@ export default function LayersPanel({
           })}
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   );
 }
