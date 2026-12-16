@@ -83,6 +83,20 @@ export default function Home() {
             <div className="mb-2 text-2xl font-semibold text-white">Tuvalu</div>
             <div className="text-[#9bb3d5]">Ocean Forecast</div>
           </Link>
+          <Link
+            href="/cok-current"
+            className="w-full max-w-[300px] rounded-3xl border border-white/10 bg-[#0a142d]/55 p-6 sm:p-8 backdrop-blur-xl transition hover:-translate-y-2 hover:border-[#2f9fff] hover:shadow-[0_0_30px_rgba(47,159,255,0.25)]"
+          >
+            <Image
+              src={`${basePath}/COK.png`}
+              alt="Cook Islands flag"
+              width={160}
+              height={107}
+              className="mx-auto mb-5 w-40 rounded-xl"
+            />
+            <div className="mb-2 text-2xl font-semibold text-white">Cook Islands</div>
+            <div className="text-[#9bb3d5]">Ocean Forecast</div>
+          </Link>
         </div>
 
         <div className="mt-10 sm:mt-20 text-base tracking-wide text-[#6f87a8]">

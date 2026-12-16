@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
+import ChartLoading from "./ChartLoading";
 import type { ProbePoint } from "../OceanViewer";
 import { CROCO_DATASET, loadDepthLevels, loadTimeSteps, loadProfileAtPoint, findNearestIndex } from "../../lib/zarrLoader";
 
@@ -43,9 +44,11 @@ export default function DepthProfile({
     }
     // Debounce: wait 600ms after last change before firing (avoids firing on every animation step)
     let cancelled = false;
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      if (!cancelled) setLoading(true);
+    });
     const timer = setTimeout(() => {
-      setLoading(true);
-
       Promise.all([loadDepthLevels(datasetName), loadTimeSteps(datasetName)])
         .then(([depths, times]) => {
           const timeIndex = findNearestIndex(
@@ -58,6 +61,7 @@ export default function DepthProfile({
               timeIndex,
               lon: probePoint!.lon,
               lat: probePoint!.lat,
+              signal: controller.signal,
             }).then((values) =>
               depths
                 .map((d, i) => ({ depth: d, value: values[i] }))
@@ -90,7 +94,7 @@ export default function DepthProfile({
         })
         .catch(() => { if (!cancelled) setLoading(false); });
     }, 600);
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [probePoint, currentTime, layer, datasetName]);
 
   if (!probePoint) {
@@ -102,11 +106,7 @@ export default function DepthProfile({
   }
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-full text-slate-500 text-xs">
-        Loading…
-      </div>
-    );
+    return <ChartLoading />;
   }
 
   if (!currentTime) {

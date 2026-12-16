@@ -22,11 +22,17 @@ interface Props {
   velocityParticlesAvailable?: boolean | null;
   modelRunTime?: string | null;
   disabledLayers?: (keyof LayerState)[];
+  // Left out of the list entirely (the dataset has no such layer).
+  hiddenLayers?: (keyof LayerState)[];
   isOpen?: boolean;
   onClose?: () => void;
   onLayerToggle: (key: keyof LayerState, value: boolean) => void;
+  // Pointer/focus is on a layer button (null when it leaves).
+  onLayerHover?: (key: keyof LayerState | null) => void;
   onDepthChange: (d: DepthLevel) => void;
   onTimeIndexChange: (i: number) => void;
+  frameReady?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
   onParticlesEnabledChange: (enabled: boolean) => void;
   onParticleSpeedChange: (speed: number) => void;
 }
@@ -41,11 +47,15 @@ export default function LayersPanel({
   velocityParticlesAvailable,
   modelRunTime,
   disabledLayers,
+  hiddenLayers,
   isOpen = false,
   onClose,
   onLayerToggle,
+  onLayerHover,
   onDepthChange,
   onTimeIndexChange,
+  frameReady,
+  onPlayingChange,
   onParticlesEnabledChange,
   onParticleSpeedChange,
 }: Props) {
@@ -90,7 +100,7 @@ export default function LayersPanel({
           overlay
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 3, background: "rgba(0,0,0,0.25)", borderRadius: 10, padding: 3 }}>
-          {LAYER_CONFIG.map(({ key, label, color, unit }) => {
+          {LAYER_CONFIG.filter(({ key }) => !hiddenLayers?.includes(key)).map(({ key, label, color, unit }) => {
             const isActive = layers[key];
             const isDisabled = disabledLayers?.includes(key) ?? false;
             return (
@@ -100,6 +110,10 @@ export default function LayersPanel({
                 aria-pressed={isActive}
                 disabled={isDisabled}
                 onClick={() => onLayerToggle(key, true)}
+                onPointerEnter={() => onLayerHover?.(key)}
+                onPointerLeave={() => onLayerHover?.(null)}
+                onFocus={() => onLayerHover?.(key)}
+                onBlur={() => onLayerHover?.(null)}
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -241,6 +255,8 @@ export default function LayersPanel({
           disableDepth={layers.seaSurfaceHeight}
           onTimeIndexChange={onTimeIndexChange}
           onDepthChange={onDepthChange}
+          frameReady={frameReady}
+          onPlayingChange={onPlayingChange}
         />
       </section>
 

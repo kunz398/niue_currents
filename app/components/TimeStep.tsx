@@ -146,12 +146,15 @@ interface Props {
   disableDepth?: boolean;
   onTimeIndexChange: (i: number) => void;
   onDepthChange: (d: DepthLevel) => void;
+  // False while the map is still loading the current step; playback holds.
+  frameReady?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 const CANVAS_H = 64;
 const SPEEDS = [0.5, 1, 2, 4];
 
-export default function TimeStep({ timeIndex, availableTimes, depth, disableDepth = false, onTimeIndexChange, onDepthChange }: Props) {
+export default function TimeStep({ timeIndex, availableTimes, depth, disableDepth = false, onTimeIndexChange, onDepthChange, frameReady = true, onPlayingChange }: Props) {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
 
@@ -168,6 +171,8 @@ export default function TimeStep({ timeIndex, availableTimes, depth, disableDept
   const depthRef = useRef(depth);
   const playingRef = useRef(false);
   const speedRef = useRef(1);
+  const frameReadyRef = useRef(frameReady);
+  const onPlayingChangeRef = useRef(onPlayingChange);
   const disableDepthRef = useRef(disableDepth);
   const onTimeRef = useRef(onTimeIndexChange);
   const onDepthRef = useRef(onDepthChange);
@@ -177,6 +182,9 @@ export default function TimeStep({ timeIndex, availableTimes, depth, disableDept
   useEffect(() => { depthRef.current = depth; }, [depth]);
   useEffect(() => { playingRef.current = playing; }, [playing]);
   useEffect(() => { speedRef.current = speed; }, [speed]);
+  useEffect(() => { frameReadyRef.current = frameReady; }, [frameReady, timeIndex]);
+  useEffect(() => { onPlayingChangeRef.current = onPlayingChange; }, [onPlayingChange]);
+  useEffect(() => { onPlayingChangeRef.current?.(playing); }, [playing]);
   useEffect(() => { disableDepthRef.current = disableDepth; }, [disableDepth]);
   useEffect(() => { onTimeRef.current = onTimeIndexChange; }, [onTimeIndexChange]);
   useEffect(() => { onDepthRef.current = onDepthChange; }, [onDepthChange]);
@@ -233,7 +241,7 @@ export default function TimeStep({ timeIndex, availableTimes, depth, disableDept
       if (!playingRef.current) return;
       if (lastTsRef.current === null) lastTsRef.current = ts;
       const elapsed = ts - lastTsRef.current;
-      if (elapsed >= msPerStep) {
+      if (elapsed >= msPerStep && frameReadyRef.current) {
         lastTsRef.current = ts;
         const cur = timeIdxRef.current;
         const tot = totalRef.current;

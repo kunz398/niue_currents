@@ -1,11 +1,16 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
+import { preconnect } from "react-dom";
 import dynamic from "next/dynamic";
 import type { MapViewState } from "@deck.gl/core";
 import ControlBar from "./ControlBar";
 import LayersPanel from "./LayersPanel";
 import BottomPanel from "./BottomPanel";
+import { getFrameKey } from "../lib/frameKey";
+import { LAYER_VARIABLES, preloadInitialFrame, preloadLayer } from "../lib/layerFrames";
+import { hasArray } from "../lib/zarrLoader";
+import { ZARR_BASE_URL } from "../lib/layers.config";
 
 
 // Dynamically import ZarrMapPanel to avoid SSR issues with maplibre-gl / deck.gl
@@ -77,6 +82,12 @@ const INITIAL_STATE: AppState = {
   modelRunTime: null,
 };
 
+const INITIAL_LAYER =
+  (Object.keys(INITIAL_STATE.layers) as (keyof LayerState)[]).find((k) => INITIAL_STATE.layers[k]) ?? "velocity";
+
+// Long enough that sweeping the pointer across the list doesn't fetch each layer.
+const HOVER_PRELOAD_DELAY_MS = 120;
+
 interface Props {
   title?: string;
   datasetName?: string;
@@ -92,6 +103,10 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
   } | null>(null);
   const [goToRequest, setGoToRequest] = useState<GoToRequest | null>(null);
   const goToNonceRef = useRef(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [settledFrame, setSettledFrame] = useState<string | null>(null);
+  // Step the charts hold on during playback (see chartFrame below).
+  const [heldChartFrame, setHeldChartFrame] = useState<{ time: string | null; depth: DepthLevel } | null>(null);
   // Layers panel becomes a slide-in drawer below the `md` breakpoint (see
   // LayersPanel) — closed by default so the map gets full width on phones.
   const [mobileLayersOpen, setMobileLayersOpen] = useState(false);
@@ -192,7 +207,73 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
 
   const currentTime =
     state.availableTimes[state.timeIndex] ?? null;
+  const activeLayer =
+    (Object.keys(state.layers) as (keyof LayerState)[]).find((k) => state.layers[k]) ?? null;
+  const frameReady = settledFrame === getFrameKey(currentTime, state.depth, activeLayer);
+
+  // The charts cost dozens of requests per time step and hundreds per depth
+  // (playback advances depth when it wraps), so during playback they stay on
+  // one step and catch up on pause. Clicking a point while playing moves them
+  // to the step on screen at that moment.
+  const currentFrame = { time: currentTime, depth: state.depth };
+  const chartFrame = (isPlaying && heldChartFrame) || currentFrame;
+  const handlePlayingChange = (playing: boolean) => {
+    setHeldChartFrame(playing ? currentFrame : null);
+    setIsPlaying(playing);
+  };
+  const handleProbePointChange = (p: ProbePoint | null) => {
+    if (isPlaying) setHeldChartFrame(currentFrame);
+    setProbePoint(p);
+  };
+
   const activeDatasetName = datasetName ?? "d1_temp_salt_uv_z_all.zarr";
+
+  // Open the data connection while the page's own scripts are still loading.
+  if (/^https?:/.test(ZARR_BASE_URL)) {
+    preconnect(new URL(ZARR_BASE_URL).origin, { crossOrigin: "anonymous" });
+  }
+
+  // Preloads only warm the cache: failures are reported by the real load.
+  useEffect(() => {
+    const controller = new AbortController();
+    preloadInitialFrame(activeDatasetName, INITIAL_LAYER, controller.signal).catch(() => {});
+    return () => controller.abort();
+  }, [activeDatasetName]);
+
+  // Not every location's dataset includes sea surface height (Niue's doesn't),
+  // so its button only appears once the dataset is known to have it.
+  const [seaSurfaceHeightDataset, setSeaSurfaceHeightDataset] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    hasArray(activeDatasetName, LAYER_VARIABLES.seaSurfaceHeight).then((available) => {
+      if (!cancelled && available) setSeaSurfaceHeightDataset(activeDatasetName);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDatasetName]);
+  const hiddenLayers: (keyof LayerState)[] =
+    seaSurfaceHeightDataset === activeDatasetName ? [] : ["seaSurfaceHeight"];
+
+  const hoverPreloadRef = useRef<AbortController | null>(null);
+  const handleLayerHover = (layer: keyof LayerState | null) => {
+    // If the layer was clicked, the map is now waiting on the same download, so
+    // this abort only withdraws the preload's interest in it.
+    hoverPreloadRef.current?.abort();
+    hoverPreloadRef.current = null;
+    if (!layer || layer === activeLayer || !currentTime || isPlaying) return;
+    const controller = new AbortController();
+    hoverPreloadRef.current = controller;
+    setTimeout(() => {
+      if (controller.signal.aborted) return;
+      preloadLayer(activeDatasetName, layer, {
+        time: currentTime,
+        depth: state.depth,
+        particlesEnabled: state.particlesEnabled,
+        signal: controller.signal,
+      }).catch(() => {});
+    }, HOVER_PRELOAD_DELAY_MS);
+  };
   const velocityParticlesAvailable =
     velocityParticleSupport?.datasetName === activeDatasetName
       ? velocityParticleSupport.available
@@ -217,11 +298,15 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
           velocityParticlesAvailable={velocityParticlesAvailable}
           modelRunTime={state.modelRunTime}
           disabledLayers={disabledLayers}
+          hiddenLayers={hiddenLayers}
           isOpen={mobileLayersOpen}
           onClose={() => setMobileLayersOpen(false)}
           onLayerToggle={setLayerToggle}
+          onLayerHover={handleLayerHover}
           onDepthChange={setDepth}
           onTimeIndexChange={setTimeIndex}
+          frameReady={frameReady}
+          onPlayingChange={handlePlayingChange}
           onParticlesEnabledChange={setParticlesEnabled}
           onParticleSpeedChange={setParticleSpeed}
         />
@@ -235,7 +320,7 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
               depth={state.depth}
               currentTime={currentTime}
               probePoint={state.probePoint}
-              onProbePointChange={setProbePoint}
+              onProbePointChange={handleProbePointChange}
               onHoverPointChange={setHoverPoint}
               goToRequest={goToRequest}
               particlesEnabled={state.particlesEnabled}
@@ -243,6 +328,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
               onModelRunTimeChange={setModelRunTime}
               onTimesChange={setAvailableTimes}
               onVelocityParticlesAvailabilityChange={setVelocityParticlesAvailability}
+              isPlaying={isPlaying}
+              onFrameSettled={setSettledFrame}
               datasetName={datasetName}
               initialView={initialView}
             />
@@ -254,8 +341,8 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
               layers={state.layers}
               probePoint={state.probePoint}
               hoverPoint={state.hoverPoint}
-              depth={state.depth}
-              currentTime={currentTime}
+              depth={chartFrame.depth}
+              currentTime={chartFrame.time}
               availableTimes={state.availableTimes}
               datasetName={datasetName}
               onGoToLocation={goToLocation}

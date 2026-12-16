@@ -24,6 +24,17 @@ export interface WindConfig {
   colormap?: string;
   minSpeed?: number;
   maxSpeed?: number;
+  // Supply u/v slices from the caller's own (shared, cached) loader instead of
+  // having the overlay open the dataset itself. Takes precedence over the
+  // *Variable settings above.
+  componentSource?: {
+    latValues: number[];
+    lonValues: number[];
+    load: (timeIdx: number, depthIdx: number, signal: AbortSignal) => Promise<{ u: Float32Array; v: Float32Array }>;
+  };
+  // Frame to load first; avoids fetching step 0 only to replace it.
+  initialTimeIndex?: number;
+  initialDepthIndex?: number;
 }
 
 type DirectionMetadata = {
@@ -38,6 +49,8 @@ type RectilinearWindField = {
   lonValues: number[];
   speedValues: number[];
   directionValues: number[];
+  // Set when fed by componentSource; speedValues/directionValues are then unused.
+  components?: { u: Float32Array; v: Float32Array };
   width: number;
   height: number;
   lonStep: number;
@@ -63,6 +76,15 @@ type WindParticle = {
 };
 
 const FLOW_SPEED_MULTIPLIER = 200;
+
+// Particles are drawn one speed band at a time: a single stroke per band is far
+// cheaper than one per particle, and this many bands still looks continuous.
+const SPEED_BANDS = 8;
+
+// When the page can't keep up, thin out the particles a step at a time.
+const PARTICLE_DENSITY_STEPS = [1, 0.7, 0.4];
+const SLOW_FPS = 28;
+const FPS_WINDOW_MS = 1500;
 
 function normalizeText(value: unknown) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -217,6 +239,12 @@ export class WindAnimationOverlay {
   private timeIndex = 0;
   private depthIndex = 0;
   private lastTimestamp = 0;
+  private destroyed = false;
+  private densityStep = 0;
+  private fpsWindowStart = 0;
+  private fpsWindowFrames = 0;
+  private slowWindows = 0;
+  private loadController: AbortController | null = null;
   private isPanning = false;
   // requestSeq is a ticket handed out per loadWindData() call; appliedRequestId
   // is the ticket of the most advanced result actually applied so far. Using
@@ -249,6 +277,8 @@ export class WindAnimationOverlay {
   constructor(map: Map, config: WindConfig, mountElement?: HTMLElement) {
     this.map = map;
     this.config = config;
+    this.timeIndex = config.initialTimeIndex ?? 0;
+    this.depthIndex = config.initialDepthIndex ?? 0;
     this.canvas = document.createElement("canvas");
     this.canvas.style.position = "absolute";
     this.canvas.style.inset = "0";
@@ -275,14 +305,76 @@ export class WindAnimationOverlay {
     this.map.on("zoomend", this.handleMoveEnd);
 
     this.syncCanvasSize();
-    void this.init();
+    void this.refresh();
   }
 
-  private async init() {
-    await this.loadWindData();
-    this.syncCanvasSize();
-    this.seedParticles(true);
-    this.startAnimation();
+  // Load the current time/depth, then start the animation (first time) or
+  // top up particles that are no longer over valid data.
+  private async refresh() {
+    this.loadController?.abort();
+    const controller = new AbortController();
+    this.loadController = controller;
+    try {
+      if (this.config.componentSource) {
+        await this.loadComponentField(controller.signal);
+      } else {
+        await this.loadWindData(this.timeIndex);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) console.error("Failed to load flow field:", err);
+      return;
+    }
+    if (this.destroyed || !this.windField) return;
+
+    if (this.animationFrame === null) {
+      this.syncCanvasSize();
+      this.seedParticles(true);
+      this.startAnimation();
+    } else {
+      // A full reseed would teleport every particle on each playback tick,
+      // which looks like stutter rather than flow.
+      this.seedParticles(false);
+      this.ensureVisibleParticles();
+    }
+  }
+
+  private async loadComponentField(signal: AbortSignal) {
+    const { latValues, lonValues, load } = this.config.componentSource!;
+    const components = await load(this.timeIndex, this.depthIndex, signal);
+    if (signal.aborted) return;
+
+    const width = lonValues.length;
+    const height = latValues.length;
+    const lonStepSigned = (lonValues[width - 1] - lonValues[0]) / (width - 1);
+    const latStepSigned = (latValues[height - 1] - latValues[0]) / (height - 1);
+    const speedFloor = this.config.minSpeed ?? 0;
+
+    this.dataBounds = {
+      lonMin: Math.min(lonValues[0], lonValues[width - 1]),
+      lonMax: Math.max(lonValues[0], lonValues[width - 1]),
+      latMin: Math.min(latValues[0], latValues[height - 1]),
+      latMax: Math.max(latValues[0], latValues[height - 1]),
+    };
+    this.windField = {
+      latValues,
+      lonValues,
+      speedValues: [],
+      directionValues: [],
+      components,
+      width,
+      height,
+      lonStep: Math.abs(lonStepSigned),
+      latStep: Math.abs(latStepSigned),
+      lonStart: lonValues[0],
+      latStart: latValues[0],
+      lonStepSigned,
+      latStepSigned,
+      lonWraps: width * Math.abs(lonStepSigned) >= 359,
+      timeCount: 0,
+      directionMetadata: buildDirectionMetadata(null),
+      speedFloor,
+      speedScale: Math.max(this.config.maxSpeed ?? 1, speedFloor + 1e-6),
+    };
   }
 
   private syncCanvasSize() {
@@ -582,8 +674,13 @@ export class WindAnimationOverlay {
   }
 
   private isValidWindPoint(lon: number, lat: number): boolean {
-    if (!this.validCells) return false;
     const idx = this.cellIndex(lon, lat);
+    const components = this.windField?.components;
+    if (components) {
+      // NaN (land) compares false; both-zero is the land sentinel.
+      return idx >= 0 && Math.abs(components.u[idx]) + Math.abs(components.v[idx]) > 0;
+    }
+    if (!this.validCells) return false;
     return idx >= 0 && this.validCells.has(idx);
   }
 
@@ -615,8 +712,37 @@ export class WindAnimationOverlay {
     return this.spawn(center.lng, center.lat);
   }
 
+  private targetParticleCount(): number {
+    return Math.round((this.config.particleCount ?? 2000) * PARTICLE_DENSITY_STEPS[this.densityStep]);
+  }
+
+  // Drops a density step after two slow windows in a row, so one hiccup while
+  // data loads doesn't count. It never climbs back: a device that struggled
+  // once would only flip-flop between the two.
+  private adaptDensity(now: number) {
+    const elapsed = now - this.fpsWindowStart;
+    this.fpsWindowFrames++;
+    if (elapsed < FPS_WINDOW_MS) return;
+    const fps = (this.fpsWindowFrames * 1000) / elapsed;
+    this.resetFpsWindow(now);
+    // A huge window means the tab was hidden, not that the device is slow.
+    if (elapsed > FPS_WINDOW_MS * 2) return;
+
+    this.slowWindows = fps < SLOW_FPS ? this.slowWindows + 1 : 0;
+    if (this.slowWindows >= 2 && this.densityStep < PARTICLE_DENSITY_STEPS.length - 1) {
+      this.densityStep++;
+      this.slowWindows = 0;
+      this.particles.length = Math.min(this.particles.length, this.targetParticleCount());
+    }
+  }
+
+  private resetFpsWindow(now: number) {
+    this.fpsWindowStart = now;
+    this.fpsWindowFrames = 0;
+  }
+
   private seedParticles(resetAll: boolean) {
-    const count = this.config.particleCount ?? 2000;
+    const count = this.targetParticleCount();
     if (resetAll || this.particles.length === 0) {
       this.particles = Array.from({ length: count }, () => this.randomParticle());
       return;
@@ -669,10 +795,15 @@ export class WindAnimationOverlay {
 
   private getWindAt(lon: number, lat: number): [u: number, v: number] {
     if (!this.windField) return [0, 0];
-    const { speedValues, directionValues, directionMetadata } = this.windField;
+    const { speedValues, directionValues, directionMetadata, components } = this.windField;
 
     const index = this.cellIndex(lon, lat);
     if (index < 0) return [0, 0];
+    if (components) {
+      const u = components.u[index];
+      const v = components.v[index];
+      return Number.isFinite(u) && Number.isFinite(v) ? [u, v] : [0, 0];
+    }
     const speed = speedValues[index];
     const direction = directionValues[index];
     if (!Number.isFinite(speed) || speed <= 0) return [0, 0];
@@ -757,14 +888,22 @@ export class WindAnimationOverlay {
     this.context.globalCompositeOperation = "lighter";
     this.context.lineCap = "round";
     this.context.lineJoin = "round";
+    const bands: (typeof segments)[] = Array.from({ length: SPEED_BANDS }, () => []);
     for (const seg of segments) {
       const t = Math.max(0, Math.min(1, (seg.speed - floor) / range));
+      bands[Math.min(SPEED_BANDS - 1, Math.floor(t * SPEED_BANDS))].push(seg);
+    }
+    for (let band = 0; band < SPEED_BANDS; band++) {
+      if (bands[band].length === 0) continue;
+      const t = (band + 0.5) / SPEED_BANDS;
       const alpha = 0.50 + 0.3 * t;
       const lineWidth = Math.max(0.8, particleSize * (0.5 + 0.9 * t));
 
       this.context.beginPath();
-      this.context.moveTo(seg.x0, seg.y0);
-      this.context.lineTo(seg.x1, seg.y1);
+      for (const seg of bands[band]) {
+        this.context.moveTo(seg.x0, seg.y0);
+        this.context.lineTo(seg.x1, seg.y1);
+      }
       this.context.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
       this.context.lineWidth = lineWidth;
       this.context.stroke();
@@ -782,9 +921,11 @@ export class WindAnimationOverlay {
     // interaction smooth. Particles resume (and reseed) on moveend.
     if (this.isPanning) {
       this.clearCanvas();
+      this.resetFpsWindow(now);
       this.animationFrame = requestAnimationFrame(this.animate);
       return;
     }
+    this.adaptDensity(now);
 
     this.fadeFrame();
     const segments = this.updateParticles(delta);
@@ -794,38 +935,27 @@ export class WindAnimationOverlay {
 
   private startAnimation() {
     this.lastTimestamp = performance.now();
+    this.resetFpsWindow(this.lastTimestamp);
     this.animationFrame = requestAnimationFrame(this.animate);
     // After one second, force visibility check
     setTimeout(() => this.ensureVisibleParticles(), 1000);
   }
 
-  public setTimeIndex(index: number) {
-    this.timeIndex = index;
-    // During playback this fires every ~400ms — a full reseed (seedParticles(true))
-    // would teleport all particles to new random spots every tick, which looks like
-    // stutter rather than flow. seedParticles(false) only replaces particles that
-    // are no longer over valid data, so the rest keep animating continuously.
-    this.loadWindData(index).then(() => {
-      this.seedParticles(false);
-      this.ensureVisibleParticles();
-    });
+  public setFrame(timeIndex: number, depthIndex: number) {
+    const depth = Math.max(0, depthIndex);
+    if (timeIndex === this.timeIndex && depth === this.depthIndex) return;
+    this.timeIndex = timeIndex;
+    this.depthIndex = depth;
+    void this.refresh();
   }
 
   public setSpeedFactor(factor: number) {
     this.config.speedFactor = factor;
   }
 
-  public setDepthIndex(index: number) {
-    this.depthIndex = Math.max(0, index);
-    // Reload the flow field at the new depth; keep existing particles in place
-    // (see setTimeIndex) rather than snapping everything to new random spots.
-    this.loadWindData(this.timeIndex).then(() => {
-      this.seedParticles(false);
-      this.ensureVisibleParticles();
-    });
-  }
-
   public destroy() {
+    this.destroyed = true;
+    this.loadController?.abort();
     if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
     this.map.off("resize", this.handleResize);
     this.map.off("movestart", this.handleMoveStart);

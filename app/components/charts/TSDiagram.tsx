@@ -12,6 +12,7 @@ import {
   Cell,
   ReferenceDot,
 } from "recharts";
+import ChartLoading from "./ChartLoading";
 import type { ProbePoint } from "../OceanViewer";
 import { CROCO_DATASET, loadDepthLevels, loadTimeSteps, loadProfileAtPoint, findNearestIndex } from "../../lib/zarrLoader";
 
@@ -84,9 +85,11 @@ export default function TSDiagram({ probePoint, currentTime, datasetName = CROCO
     }
     // Debounce: wait 600ms after last change before firing
     let cancelled = false;
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      if (!cancelled) setLoading(true);
+    });
     const timer = setTimeout(() => {
-      setLoading(true);
-
       Promise.all([loadDepthLevels(datasetName), loadTimeSteps(datasetName)])
         .then(async ([depths, times]) => {
           const timeIndex = findNearestIndex(
@@ -94,8 +97,8 @@ export default function TSDiagram({ probePoint, currentTime, datasetName = CROCO
             new Date(currentTime).getTime()
           );
           const [temperature, salinity] = await Promise.all([
-            loadProfileAtPoint(datasetName, "temperature", { timeIndex, lon: probePoint.lon, lat: probePoint.lat }),
-            loadProfileAtPoint(datasetName, "salinity", { timeIndex, lon: probePoint.lon, lat: probePoint.lat }),
+            loadProfileAtPoint(datasetName, "temperature", { timeIndex, lon: probePoint.lon, lat: probePoint.lat, signal: controller.signal }),
+            loadProfileAtPoint(datasetName, "salinity", { timeIndex, lon: probePoint.lon, lat: probePoint.lat, signal: controller.signal }),
           ]);
           return depths.map((d, i) => ({
             depth: d,
@@ -110,7 +113,7 @@ export default function TSDiagram({ probePoint, currentTime, datasetName = CROCO
         })
         .catch(() => { if (!cancelled) setLoading(false); });
     }, 600);
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [probePoint, currentTime, datasetName]);
 
   if (!probePoint) {
@@ -122,11 +125,7 @@ export default function TSDiagram({ probePoint, currentTime, datasetName = CROCO
   }
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-full text-slate-500 text-xs">
-        Loading…
-      </div>
-    );
+    return <ChartLoading />;
   }
 
   const validData = data.filter(

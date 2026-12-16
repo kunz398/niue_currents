@@ -5,7 +5,9 @@ import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import Map, { type MapRef } from "react-map-gl/maplibre";
 import { DeckGL } from "@deck.gl/react";
 import { BitmapLayer, ScatterplotLayer } from "@deck.gl/layers";
-import type { MapViewState } from "@deck.gl/core";
+import { COORDINATE_SYSTEM, type MapViewState } from "@deck.gl/core";
+import { getFrameKey } from "../lib/frameKey";
+import { LAYER_VARIABLES, loadLayerFrame } from "../lib/layerFrames";
 import type { DepthLevel, GoToRequest, LayerState, ProbePoint } from "./OceanViewer";
 import {
   CROCO_DATASET,
@@ -14,6 +16,7 @@ import {
   loadLatLon,
   loadModelInitTime,
   findNearestIndex,
+  findNearestLonIndex,
   hasArray,
   loadRasterSlice,
 } from "../lib/zarrLoader";
@@ -40,16 +43,16 @@ const DEFAULT_INITIAL_VIEW: MapViewState = {
 // use the sequential violet-to-yellow "viridis" ramp.
 const RASTER_VARIABLES: Record<
   keyof LayerState,
-  { variable: string; min: number; max: number; label: string; colormap: ColormapName }
+  { min: number; max: number; label: string; colormap: ColormapName }
 > = {
-  temperature: { variable: "temperature", min: 20, max: 30, label: "Temperature (°C)", colormap: "red-blue" },
-  salinity: { variable: "salinity", min: 34, max: 36, label: "Salinity (PSU)", colormap: "viridis" },
-  velocity: { variable: "current_speed", min: 0, max: 0.8, label: "Velocity (m/s)", colormap: "viridis" },
+  temperature: { min: 20, max: 30, label: "Temperature (°C)", colormap: "red-blue" },
+  salinity: { min: 34, max: 36, label: "Salinity (PSU)", colormap: "viridis" },
+  velocity: { min: 0, max: 0.8, label: "Velocity (m/s)", colormap: "viridis" },
   // zeta is "free-surface elevation above geoid", not a zero-centered
   // anomaly — both Niue and Tuvalu's actual data clusters around 0.45-0.87m
   // (verified against the live datasets), so the domain is set to that band
   // rather than 0-0.8 to avoid washing out almost the whole map in one color.
-  seaSurfaceHeight: { variable: "zeta", min: 0.4, max: 0.9, label: "Sea Surface Height (m)", colormap: "red-blue" },
+  seaSurfaceHeight: { min: 0.4, max: 0.9, label: "Sea Surface Height (m)", colormap: "red-blue" },
 };
 const RASTER_KEYS = Object.keys(RASTER_VARIABLES) as (keyof LayerState)[];
 
@@ -149,6 +152,11 @@ interface Props {
   onModelRunTimeChange?: (iso: string | null) => void;
   onTimesChange?: (times: string[]) => void;
   onVelocityParticlesAvailabilityChange?: (datasetName: string, available: boolean) => void;
+  // While playing, upcoming frames are preloaded.
+  isPlaying?: boolean;
+  // Reports the frame now on screen (or that failed to load), so playback can
+  // wait for it before advancing.
+  onFrameSettled?: (frameKey: string) => void;
   datasetName?: string;
   initialView?: MapViewState;
 }
@@ -156,6 +164,9 @@ interface Props {
 // Base displacement multiplier for the velocity flow particles before the
 // user's speed control (particleSpeed) is applied.
 const BASE_PARTICLE_SPEED_FACTOR = 0.35;
+
+// How many time steps to fetch ahead of the one on screen during playback.
+const PRELOAD_STEPS = 2;
 
 export default function ZarrMapPanel({
   layers,
@@ -170,6 +181,8 @@ export default function ZarrMapPanel({
   onModelRunTimeChange,
   onTimesChange,
   onVelocityParticlesAvailabilityChange,
+  isPlaying = false,
+  onFrameSettled,
   datasetName = CROCO_DATASET,
   initialView = DEFAULT_INITIAL_VIEW,
 }: Props) {
@@ -180,6 +193,10 @@ export default function ZarrMapPanel({
   const [coords, setCoords] = useState<Coords | null>(null);
   const [raster, setRaster] = useState<RasterImage | null>(null);
   const [dynamicRange, setDynamicRange] = useState<DynamicRangeState | null>(null);
+  // What failed to load, if anything; "missing" means the dataset has no such
+  // layer, so retrying is pointless. Bumping loadAttempt retries.
+  const [loadError, setLoadError] = useState<"coords" | "layer" | "missing" | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const mapRef = useRef<MapRef>(null);
   const [mapReady, setMapReady] = useState(false);
   const [velocityComponentsSupport, setVelocityComponentsSupport] = useState<{
@@ -191,7 +208,15 @@ export default function ZarrMapPanel({
   // Raw values behind the current raster canvas, kept alongside it so a click
   // can look up the value under the cursor without a separate network round-trip.
   const rasterGridRef = useRef<{ data: Float32Array; width: number; height: number } | null>(null);
-  const [valuePopup, setValuePopup] = useState<{ lon: number; lat: number; value: number | null } | null>(null);
+  // lon/lat is where the user clicked (anchors the popup); cellLon/cellLat is
+  // the centre of the model cell the value actually comes from.
+  const [valuePopup, setValuePopup] = useState<{
+    lon: number;
+    lat: number;
+    cellLon: number;
+    cellLat: number;
+    value: number | null;
+  } | null>(null);
 
   const activeKey = RASTER_KEYS.find((k) => layers[k]) ?? null;
 
@@ -212,9 +237,14 @@ export default function ZarrMapPanel({
           lat,
           lon,
         });
+        setLoadError(null);
         onTimesChange?.(times);
       })
-      .catch((err) => console.error("Failed to load Zarr coordinates:", err));
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError("coords");
+        console.error("Failed to load Zarr coordinates:", err);
+      });
     loadModelInitTime(datasetName)
       .then((iso) => {
         if (!cancelled) onModelRunTimeChange?.(iso);
@@ -223,7 +253,9 @@ export default function ZarrMapPanel({
     return () => {
       cancelled = true;
     };
-  }, [datasetName, onModelRunTimeChange, onTimesChange]);
+    // A retry only needs to redo this if it's what failed (coords stay null).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [datasetName, onModelRunTimeChange, onTimesChange, coords ? 0 : loadAttempt]);
 
   // Some datasets (currently Tuvalu) carry current_speed but no u/v arrays.
   // Probe once per dataset so velocity raster still works while particle
@@ -255,6 +287,25 @@ export default function ZarrMapPanel({
     velocityComponentsSupport?.datasetName === datasetName &&
     velocityComponentsSupport.enabled;
 
+  // Read by the raster effect without re-running it: toggling particles or
+  // playback must not by itself reload the current frame.
+  const particlesEnabledRef = useRef(particlesEnabled);
+  useEffect(() => {
+    particlesEnabledRef.current = particlesEnabled;
+  }, [particlesEnabled]);
+
+  // Live only while playing; aborted on pause or when the layer/depth changes.
+  const preloadSignalRef = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    if (!isPlaying) return;
+    const controller = new AbortController();
+    preloadSignalRef.current = controller.signal;
+    return () => {
+      controller.abort();
+      preloadSignalRef.current = null;
+    };
+  }, [isPlaying, activeKey, depth, datasetName]);
+
   // Rebuild the colour raster whenever the active layer, depth, or time changes.
   useEffect(() => {
     if (!coords || !activeKey || !currentTime) {
@@ -262,11 +313,15 @@ export default function ZarrMapPanel({
       setDynamicRange(null);
       rasterGridRef.current = null;
       setValuePopup(null);
+      // Nothing to draw, so playback has nothing to wait for.
+      if (coords && currentTime) onFrameSettled?.(getFrameKey(currentTime, depth, activeKey));
       return;
     }
 
     let cancelled = false;
-    const { variable, min: configMin, max: configMax, colormap: colormapName } = RASTER_VARIABLES[activeKey];
+    const controller = new AbortController();
+    const frameKey = getFrameKey(currentTime, depth, activeKey);
+    const { min: configMin, max: configMax, colormap: colormapName } = RASTER_VARIABLES[activeKey];
     const isDynamic = DYNAMIC_RANGE_KEYS.has(activeKey);
     const timeIndex = findNearestIndex(coords.timesMs, new Date(currentTime).getTime());
     const depthIndex = findNearestIndex(coords.depths, depth);
@@ -277,7 +332,25 @@ export default function ZarrMapPanel({
       setDynamicRange(null);
     }
 
-    loadRasterSlice(datasetName, variable, { timeIndex, depthIndex })
+    const loadFrame = (frameTimeIndex: number, signal: AbortSignal) => {
+      const selector = { timeIndex: frameTimeIndex, depthIndex, signal };
+      return loadLayerFrame(datasetName, activeKey, selector, particlesEnabledRef.current);
+    };
+
+    // One at a time and nearest first, so preloading never competes with the
+    // frame needed next.
+    const preloadNextFrames = async () => {
+      const signal = preloadSignalRef.current;
+      if (!signal) return;
+      const last = Math.min(timeIndex + PRELOAD_STEPS, coords.times.length - 1);
+      try {
+        for (let i = timeIndex + 1; i <= last; i++) await loadFrame(i, signal);
+      } catch {
+        // Cancelled or failed — the frame loads normally when it's reached.
+      }
+    };
+
+    loadFrame(timeIndex, controller.signal)
       .then(({ data, height, width }) => {
         if (cancelled) return;
         rasterGridRef.current = { data, width, height };
@@ -358,16 +431,19 @@ export default function ZarrMapPanel({
         const range = max - min || 1;
 
         // The grid rows are evenly spaced in *latitude*, but deck.gl's
-        // BitmapLayer paints the texture evenly in *Web-Mercator Y*. Over this
-        // dataset's ~6° tall extent that mismatch slides the land mask ~3 km
-        // (several cells) off the coastline near the island. Fix it by
-        // resampling every output row to a uniform Mercator step, picking the
-        // model row whose latitude actually falls there. Longitude needs no such
-        // correction — it's linear in Mercator X — so columns map straight through.
+        // BitmapLayer by default paints the texture evenly in *Web-Mercator Y*,
+        // which slides the land mask several cells off the coastline. The layer
+        // is drawn with `_imageCoordinateSystem: "lnglat"` (see rasterLayer
+        // below) so the GPU reprojects every pixel exactly — the canvas here is
+        // just the model grid, one pixel per cell, flipped so row 0 is north.
+        // (Resampling rows to a Mercator step on the CPU instead snapped every
+        // cell edge to the nearest output row, misplacing it by up to half a
+        // cell — enough to paint a land cell with its neighbour's colour.)
         const latN = coords.lat.length;
         const lonN = coords.lon.length;
         const latStep = (coords.lat[latN - 1] - coords.lat[0]) / (latN - 1); // signed
         const lonStep = (coords.lon[lonN - 1] - coords.lon[0]) / (lonN - 1); // signed
+        const latAscending = latStep > 0;
         const lonAscending = lonStep > 0;
 
         // BitmapLayer bounds are the outer *edges* of the image, but lat/lon
@@ -378,24 +454,10 @@ export default function ZarrMapPanel({
         const lonEdgeMin = Math.min(coords.lon[0], coords.lon[lonN - 1]) - Math.abs(lonStep) / 2;
         const lonEdgeMax = Math.max(coords.lon[0], coords.lon[lonN - 1]) + Math.abs(lonStep) / 2;
 
-        const d2r = Math.PI / 180;
-        const mercY = (deg: number) => Math.log(Math.tan(Math.PI / 4 + (deg * d2r) / 2));
-        const invMercY = (y: number) => (2 * Math.atan(Math.exp(y)) - Math.PI / 2) / d2r;
-        const mercTop = mercY(latEdgeMax); // output row 0 = north
-        const mercBot = mercY(latEdgeMin);
-
         for (let row = 0; row < height; row++) {
-          // Latitude at this output row's Mercator centre, then the model row
-          // whose cell that latitude lands in.
-          const lat = invMercY(mercTop + ((row + 0.5) / height) * (mercBot - mercTop));
-          const srcRow = Math.round((lat - coords.lat[0]) / latStep);
+          // Output row 0 = north edge of the image.
+          const srcRow = latAscending ? height - 1 - row : row;
           const rowOff = row * width * 4;
-
-          if (srcRow < 0 || srcRow >= latN) {
-            for (let col = 0; col < width; col++) imageData.data[rowOff + col * 4 + 3] = 0;
-            continue;
-          }
-
           const srcRowOff = srcRow * width;
           for (let col = 0; col < width; col++) {
             const srcCol = lonAscending ? col : width - 1 - col;
@@ -426,18 +488,47 @@ export default function ZarrMapPanel({
           canvas,
           bounds: [lonEdgeMin, latEdgeMin, lonEdgeMax, latEdgeMax],
         });
+        setLoadError(null);
+        onFrameSettled?.(frameKey);
+        void preloadNextFrames();
       })
       .catch((err) => {
-        if (!cancelled && isDynamic) {
+        if (cancelled) return;
+        if (isDynamic) {
           setDynamicRange(null);
         }
+        // Clear the old frame rather than leave it showing under this label.
+        setRaster(null);
+        rasterGridRef.current = null;
+        setValuePopup(null);
+        setLoadError("layer");
+        hasArray(datasetName, LAYER_VARIABLES[activeKey]).then((available) => {
+          if (!cancelled && !available) setLoadError("missing");
+        });
+        // Don't let one bad frame stall playback forever.
+        onFrameSettled?.(frameKey);
         console.error("Failed to load raster slice:", err);
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
+      setLoadError(null);
     };
-  }, [coords, activeKey, depth, currentTime, datasetName]);
+  }, [coords, activeKey, depth, currentTime, datasetName, onFrameSettled, loadAttempt]);
+
+  // Same frame the raster shows, for the particle overlay.
+  const frame = useMemo(
+    () =>
+      coords && currentTime
+        ? {
+            timeIndex: findNearestIndex(coords.timesMs, new Date(currentTime).getTime()),
+            depthIndex: findNearestIndex(coords.depths, depth),
+          }
+        : null,
+    [coords, currentTime, depth]
+  );
+  const frameKnown = frame !== null;
 
   // Drive a canvas-based flow-particle animation (u/v current vectors) on top
   // of the map while the velocity layer is active. This is a maplibre overlay
@@ -448,6 +539,8 @@ export default function ZarrMapPanel({
     if (
       !map ||
       !mapReady ||
+      !coords ||
+      !frame ||
       activeKey !== "velocity" ||
       !particlesEnabled ||
       !canAnimateVelocity
@@ -462,10 +555,20 @@ export default function ZarrMapPanel({
       {
         datasetName,
         zarrBaseUrl: ZARR_BASE_URL,
-        uVariable: "u",
-        vVariable: "v",
-        latVariable: "lat",
-        lonVariable: "lon",
+        componentSource: {
+          latValues: coords.lat,
+          lonValues: coords.lon,
+          load: async (timeIndex, depthIndex, signal) => {
+            const selector = { timeIndex, depthIndex, signal };
+            const [u, v] = await Promise.all([
+              loadRasterSlice(datasetName, "u", selector),
+              loadRasterSlice(datasetName, "v", selector),
+            ]);
+            return { u: u.data, v: v.data };
+          },
+        },
+        initialTimeIndex: frame.timeIndex,
+        initialDepthIndex: frame.depthIndex,
         speedFactor: BASE_PARTICLE_SPEED_FACTOR * particleSpeed,
         particleCount: 2000,
         particleSize: 2.6,
@@ -482,8 +585,9 @@ export default function ZarrMapPanel({
     };
     // particleSpeed is intentionally excluded: live speed changes are pushed
     // via setSpeedFactor() below instead of tearing down/reseeding particles.
+    // `frame` likewise goes through setFrame(); only its availability matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapReady, activeKey, particlesEnabled, datasetName, canAnimateVelocity]);
+  }, [mapReady, activeKey, particlesEnabled, datasetName, canAnimateVelocity, coords, frameKnown, loadAttempt]);
 
   // Adjust particle speed live without recreating the overlay (avoids a reseed/flicker).
   useEffect(() => {
@@ -492,16 +596,8 @@ export default function ZarrMapPanel({
 
   // Keep the particle field's time/depth in sync with the rest of the panel.
   useEffect(() => {
-    if (!coords || !currentTime) return;
-    const timeIndex = findNearestIndex(coords.timesMs, new Date(currentTime).getTime());
-    windOverlayRef.current?.setTimeIndex(timeIndex);
-  }, [coords, currentTime, activeKey]);
-
-  useEffect(() => {
-    if (!coords) return;
-    const depthIndex = findNearestIndex(coords.depths, depth);
-    windOverlayRef.current?.setDepthIndex(depthIndex);
-  }, [coords, depth, activeKey]);
+    if (frame) windOverlayRef.current?.setFrame(frame.timeIndex, frame.depthIndex);
+  }, [frame]);
 
   const rasterLayer = useMemo(() => {
     if (!raster) return null;
@@ -520,6 +616,9 @@ export default function ZarrMapPanel({
       id: "zarr-raster",
       image: raster.canvas,
       bounds: [lonMin + offset, latMin, lonMax + offset, latMax],
+      // The canvas is an equirectangular lat/lon grid — have the shader map
+      // each screen pixel back to lon/lat so cells land exactly where they are.
+      _imageCoordinateSystem: COORDINATE_SYSTEM.LNGLAT,
       opacity: 0.85,
       parameters: { depthTest: false },
       // Nearest-neighbour sampling: prevents WebGL from blurring the texture
@@ -574,12 +673,12 @@ export default function ZarrMapPanel({
       }
 
       const latIdx = findNearestIndex(coords.lat, lat);
-      const lonIdx = findNearestIndex(coords.lon, lon);
+      const lonIdx = findNearestLonIndex(coords.lon, lon);
       const raw = grid.data[latIdx * grid.width + lonIdx];
       // Land cells carry a 0 sentinel instead of NaN (same quirk the raster
       // colouring works around) — surface those as "no data" rather than 0.
       const value = Number.isFinite(raw) && raw !== 0 ? raw : null;
-      setValuePopup({ lon, lat, value });
+      setValuePopup({ lon, lat, cellLon: coords.lon[lonIdx], cellLat: coords.lat[latIdx], value });
     },
     [onProbePointChange, coords]
   );
@@ -710,7 +809,12 @@ export default function ZarrMapPanel({
               {valuePopup.value !== null ? valuePopup.value.toFixed(2) : "No data"}
             </p>
             <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-              {`${Math.abs(valuePopup.lat).toFixed(4)}°${valuePopup.lat >= 0 ? "N" : "S"}, ${Math.abs(valuePopup.lon).toFixed(4)}°${valuePopup.lon >= 0 ? "E" : "W"}`}
+              {(() => {
+                // Report the model cell centre (what the value belongs to),
+                // normalised to ±180° so it reads as a normal E/W longitude.
+                const cellLon = ((((valuePopup.cellLon + 180) % 360) + 360) % 360) - 180;
+                return `cell ${Math.abs(valuePopup.cellLat).toFixed(4)}°${valuePopup.cellLat >= 0 ? "N" : "S"}, ${Math.abs(cellLon).toFixed(4)}°${cellLon >= 0 ? "E" : "W"}`;
+              })()}
             </p>
           </div>
         </div>
@@ -723,6 +827,33 @@ export default function ZarrMapPanel({
       <div ref={particleMountRef} className="absolute inset-0 pointer-events-none" />
 
       {/* Legend colorbar — for the single active raster layer */}
+      {loadError && (activeKey || loadError === "coords") && (
+        <div
+          role="alert"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-[10010] flex items-center gap-3 bg-[#1a1f2e]/95 border border-[#2d3748] rounded-lg px-3 py-2 text-xs text-slate-200 shadow-lg"
+        >
+          <span>
+            {loadError === "missing"
+              ? "This layer isn't available for this location."
+              : loadError === "coords"
+              ? "Couldn't load the forecast data."
+              : "Couldn't load this layer."}
+          </span>
+          {loadError !== "missing" && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoadError(null);
+                setLoadAttempt((n) => n + 1);
+              }}
+              className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-white transition-colors"
+            >
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+
       {activeLegend && (
         <div className="absolute bottom-3 left-3 sm:bottom-4 sm:left-4 z-[10010] pointer-events-none select-none">
           <div className="bg-[#1a1f2e]/90 rounded-lg px-2.5 py-1.5 sm:px-3 sm:py-2 border border-[#2d3748]">

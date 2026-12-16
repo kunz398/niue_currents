@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
+import ChartLoading from "./ChartLoading";
 import type { DepthLevel, ProbePoint } from "../OceanViewer";
 import { CROCO_DATASET, loadDepthLevels, loadTimeSteps, loadTimeSeriesAtPoint, findNearestIndex } from "../../lib/zarrLoader";
 
@@ -51,23 +52,40 @@ export default function TimeSeries({
   const [loading, setLoading] = useState(false);
   const hasRequestContext = Boolean(probePoint) && availableTimes.length > 0;
 
+  const [progress, setProgress] = useState(0);
+
   useEffect(() => {
     if (!probePoint || availableTimes.length === 0) {
       return;
     }
     let cancelled = false;
-    queueMicrotask(() => setLoading(true));
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setProgress(0);
+      setLoading(true);
+    });
+
+    // One file per time step and variable, so this takes a while on first load.
+    const fractions = layer2 ? [0, 0] : [0];
+    const reportProgress = (index: number, fraction: number) => {
+      if (cancelled) return;
+      fractions[index] = fraction;
+      setProgress(fractions.reduce((a, b) => a + b, 0) / fractions.length);
+    };
 
     Promise.all([loadDepthLevels(datasetName), loadTimeSteps(datasetName)])
       .then(([depths, times]) => {
         const depthIndex = findNearestIndex(depths, depth);
         const firstTime = times[0];
 
-        function fetchLayer(variable: string): Promise<TSPoint[]> {
+        function fetchLayer(variable: string, index: number): Promise<TSPoint[]> {
           return loadTimeSeriesAtPoint(datasetName, variable, {
             depthIndex,
             lon: probePoint!.lon,
             lat: probePoint!.lat,
+            signal: controller.signal,
+            onProgress: (fraction) => reportProgress(index, fraction),
           }).then((values) =>
             times.map((t, i) => ({
               timeLabel: formatLabel(t, firstTime),
@@ -76,7 +94,7 @@ export default function TimeSeries({
           );
         }
 
-        return Promise.all([fetchLayer(layer), layer2 ? fetchLayer(layer2) : Promise.resolve(null)]);
+        return Promise.all([fetchLayer(layer, 0), layer2 ? fetchLayer(layer2, 1) : Promise.resolve(null)]);
       })
       .then(([primary, secondary]) => {
         if (cancelled) return;
@@ -92,7 +110,7 @@ export default function TimeSeries({
         setData([]);
         setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
   }, [probePoint, depth, availableTimes, layer, layer2, datasetName]);
 
   if (!probePoint) {
@@ -104,11 +122,7 @@ export default function TimeSeries({
   }
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center h-full text-slate-500 text-xs">
-        Loading…
-      </div>
-    );
+    return <ChartLoading progress={progress} />;
   }
 
   if (!hasRequestContext || data.length === 0) {

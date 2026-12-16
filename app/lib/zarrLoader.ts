@@ -6,8 +6,11 @@
  * exactly one place to change when switching local ↔ remote storage.
  */
 
-import { HTTPStore, openArray } from "zarr";
+import { HTTPStore, KeyError, openArray } from "zarr";
+import { registerBloscWorkerCodec } from "./bloscWorkerCodec";
 import { ZARR_BASE_URL } from "./layers.config";
+
+registerBloscWorkerCodec();
 
 /**
  * zarr's HTTPStore calls the bare global `fetch` per chunk with no retry —
@@ -21,18 +24,25 @@ import { ZARR_BASE_URL } from "./layers.config";
 if (typeof window !== "undefined" && !(window as { __retryFetchPatched?: boolean }).__retryFetchPatched) {
   const originalFetch = window.fetch.bind(window);
   const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
-  const MAX_RETRIES = 3;
+  const MAX_RETRIES = 5;
   const BASE_DELAY_MS = 300;
+  const MAX_DELAY_MS = 4000;
 
   window.fetch = async (input, init) => {
     for (let attempt = 0; ; attempt++) {
       try {
-        const res = await originalFetch(input, init);
+        // "force-cache" replays a stored error response just like a good one,
+        // so a retry has to bypass (and thereby overwrite) the cached copy.
+        const attemptInit =
+          attempt > 0 && init?.cache === "force-cache" ? { ...init, cache: "reload" as const } : init;
+        const res = await originalFetch(input, attemptInit);
         if (res.ok || !RETRYABLE_STATUSES.has(res.status) || attempt >= MAX_RETRIES) return res;
       } catch (err) {
-        if (attempt >= MAX_RETRIES) throw err;
+        // A deliberate cancellation isn't a blip — never retry it.
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+        if (signal?.aborted || attempt >= MAX_RETRIES) throw err;
       }
-      await new Promise((r) => setTimeout(r, BASE_DELAY_MS * 2 ** attempt));
+      await new Promise((r) => setTimeout(r, Math.min(BASE_DELAY_MS * 2 ** attempt, MAX_DELAY_MS)));
     }
   };
   (window as { __retryFetchPatched?: boolean }).__retryFetchPatched = true;
@@ -83,7 +93,30 @@ export function getStore(
 /*  Array cache – avoid reopening the same array repeatedly            */
 /* ------------------------------------------------------------------ */
 const arrayCache = new Map<string, Promise<import("zarr").ZarrArray>>();
-const consolidatedMetadataCache = new Map<string, Promise<Record<string, unknown> | null>>();
+
+interface ConsolidatedMetadata {
+  entries: Record<string, unknown>;
+  /** Identifies the model run for cache-busting; null while it may still be uploading. */
+  version: string | null;
+}
+const consolidatedMetadataCache = new Map<string, Promise<ConsolidatedMetadata | null>>();
+
+/**
+ * A run's `.zmetadata` can land well before its chunks do (Niue's upload was
+ * observed to take ~2h with metadata first). Chunks fetched in that window may
+ * still be the previous run's, so they must not be cached as belonging to this
+ * one. Until the metadata is this old, chunks are revalidated on every read.
+ */
+const UPLOAD_SETTLE_MS = 4 * 60 * 60 * 1000;
+
+function getRunVersion(headers: Headers): string | null {
+  const modified = Date.parse(headers.get("Last-Modified") ?? "");
+  if (!Number.isFinite(modified)) return null;
+  // Prefer the server's clock over the visitor's, which may be wrong.
+  const serverNow = Date.parse(headers.get("Date") ?? "");
+  const now = Number.isFinite(serverNow) ? serverNow : Date.now();
+  return now - modified > UPLOAD_SETTLE_MS ? modified.toString(36) : null;
+}
 
 /**
  * Open (or reuse) a Zarr array under a dataset.
@@ -97,16 +130,13 @@ export function getArray(
   const key = `${store.url}/${variable}`;
   let promise = arrayCache.get(key);
   if (!promise) {
-    promise = openArray({ store, path: variable, mode: "r" })
-      .catch(async (e: Error) => {
-        // Some published stores ship consolidated metadata in .zmetadata but
-        // don't expose per-array .zarray/.zattrs files. Fall back to a virtual
-        // metadata view so openArray can still resolve array metadata.
-        const consolidatedStore = await getConsolidatedMetadataStore(store, variable);
-        if (!consolidatedStore) {
-          throw e;
+    promise = getConsolidatedMetadataStore(store, variable)
+      // Stores without consolidated metadata fall back to per-array files.
+      .then(async (consolidated) => {
+        if (!consolidated && (await loadConsolidatedMetadata(store))) {
+          throw new Error("variable is not in the dataset");
         }
-        return openArray({ store: consolidatedStore, path: variable, mode: "r" });
+        return openArray({ store: consolidated ?? store, path: variable, mode: "r" });
       })
       .catch((e: Error) => {
         arrayCache.delete(key);
@@ -121,7 +151,7 @@ export function getArray(
   return promise;
 }
 
-async function loadConsolidatedMetadata(store: HTTPStore): Promise<Record<string, unknown> | null> {
+async function loadConsolidatedMetadata(store: HTTPStore): Promise<ConsolidatedMetadata | null> {
   const key = `${store.url}/.zmetadata`;
   let promise = consolidatedMetadataCache.get(key);
   if (!promise) {
@@ -132,9 +162,16 @@ async function loadConsolidatedMetadata(store: HTTPStore): Promise<Record<string
         if (!parsed || typeof parsed !== "object" || !parsed.metadata || typeof parsed.metadata !== "object") {
           return null;
         }
-        return parsed.metadata as Record<string, unknown>;
+        return {
+          entries: parsed.metadata as Record<string, unknown>,
+          version: getRunVersion(response.headers),
+        };
       })
-      .catch(() => null);
+      .catch(() => {
+        // Network failure, not "absent" — let the next caller try again.
+        consolidatedMetadataCache.delete(key);
+        return null;
+      });
     consolidatedMetadataCache.set(key, promise);
   }
   return promise;
@@ -158,51 +195,42 @@ async function getConsolidatedMetadataStore(
   deleteItem: (item: string) => Promise<boolean>;
   containsItem: (item: string) => Promise<boolean>;
 } | null> {
-  const metadata = await loadConsolidatedMetadata(store);
-  if (!metadata) return null;
+  const consolidated = await loadConsolidatedMetadata(store);
+  if (!consolidated || !(`${variable}/.zarray` in consolidated.entries)) return null;
+  const { entries, version } = consolidated;
 
-  const variableZarrayKey = `${variable}/.zarray`;
-  const variableZattrsKey = `${variable}/.zattrs`;
-  if (!(variableZarrayKey in metadata)) {
-    return null;
-  }
-
-  const virtualMetadata = new Map<string, ArrayBuffer>();
-  const keysToInject = [
-    ".zgroup",
-    ".zattrs",
-    variableZarrayKey,
-    variableZattrsKey,
-  ];
-
-  for (const k of keysToInject) {
-    if (k in metadata) {
-      virtualMetadata.set(k, encodeJson(metadata[k]));
-    }
-  }
-
-  const storeLike = store as unknown as {
-    url: string;
-    getItem: (item: string, opts?: RequestInit) => Promise<ArrayBuffer>;
-    setItem: (item: string, value: string | ArrayBuffer) => Promise<boolean>;
-    deleteItem: (item: string) => Promise<boolean>;
-    containsItem: (item: string) => Promise<boolean>;
-  };
+  const isMetadataKey = (key: string) => /(^|\/)\.z(array|group|attrs)$/.test(key);
 
   return {
-    url: storeLike.url,
-    getItem: async (item: string, opts?: RequestInit) => {
-      const normalized = normalizeStoreKey(item);
-      const injected = virtualMetadata.get(normalized);
-      if (injected) return injected;
-      return storeLike.getItem(normalized, opts);
+    url: store.url,
+    getItem: async (item, opts) => {
+      const key = normalizeStoreKey(item);
+      if (isMetadataKey(key)) {
+        // .zmetadata is complete, so a missing key needs no network round-trip.
+        if (!(key in entries)) throw new KeyError(key);
+        return encodeJson(entries[key]);
+      }
+      // Once a run has settled its chunks never change, so the run version in
+      // the URL lets the browser reuse them with no revalidation; the next run
+      // gets new URLs. Before that, revalidate (cheap 304s when unchanged).
+      const response = await fetch(`${store.url}/${key}${version ? `?v=${version}` : ""}`, {
+        mode: "cors",
+        cache: version ? "force-cache" : "no-cache",
+        ...opts,
+      });
+      if (response.status === 404) throw new KeyError(key);
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      return response.arrayBuffer();
     },
-    setItem: (item, value) => storeLike.setItem(item, value),
-    deleteItem: (item) => storeLike.deleteItem(item),
-    containsItem: async (item: string) => {
-      const normalized = normalizeStoreKey(item);
-      if (virtualMetadata.has(normalized)) return true;
-      return storeLike.containsItem(normalized);
+    setItem: async () => {
+      throw new Error("Store is read-only");
+    },
+    deleteItem: async () => {
+      throw new Error("Store is read-only");
+    },
+    containsItem: async (item) => {
+      const key = normalizeStoreKey(item);
+      return isMetadataKey(key) ? key in entries : store.containsItem(key);
     },
   };
 }
@@ -228,6 +256,81 @@ function cached<T>(key: string, load: () => Promise<T>): Promise<T> {
   return promise;
 }
 
+/**
+ * Cache of in-flight and finished reads that several consumers can share
+ * (e.g. the raster and the particles both need u/v). A download is cancelled
+ * only when *every* consumer waiting on it has aborted. Least-recently-used
+ * entries are dropped once the total weight passes `maxWeight`.
+ */
+class SharedReadCache<T> {
+  private entries = new Map<
+    string,
+    { promise: Promise<T>; controller: AbortController; users: number; weight: number }
+  >();
+  private totalWeight = 0;
+
+  constructor(private maxWeight: number, private weigh: (value: T) => number) {}
+
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
+  get(key: string, load: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+
+    let entry = this.entries.get(key);
+    if (entry) {
+      // Re-insert so Map order tracks recency.
+      this.entries.delete(key);
+      this.entries.set(key, entry);
+    } else {
+      const controller = new AbortController();
+      const created = { promise: load(controller.signal), controller, users: 0, weight: 0 };
+      entry = created;
+      this.entries.set(key, created);
+      created.promise.then(
+        (value) => {
+          if (this.entries.get(key) !== created) return;
+          created.weight = this.weigh(value);
+          this.totalWeight += created.weight;
+          this.evict(key);
+        },
+        () => {
+          if (this.entries.get(key) === created) this.entries.delete(key);
+        }
+      );
+    }
+
+    const shared = entry;
+    shared.users++;
+    if (!signal) return shared.promise;
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        shared.users--;
+        if (shared.users === 0 && shared.weight === 0) {
+          if (this.entries.get(key) === shared) this.entries.delete(key);
+          shared.controller.abort();
+        }
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      shared.promise
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  }
+
+  private evict(keep: string) {
+    for (const [key, entry] of this.entries) {
+      if (this.totalWeight <= this.maxWeight) return;
+      if (key === keep || entry.weight === 0) continue; // weight 0 = still loading
+      this.entries.delete(key);
+      this.totalWeight -= entry.weight;
+    }
+  }
+}
+
 type JsonObject = Record<string, unknown>;
 
 function parseIsoToMs(value: unknown): number | null {
@@ -236,7 +339,9 @@ function parseIsoToMs(value: unknown): number | null {
   if (!trimmed) return null;
   // Keep only millisecond precision so dates like ...000000000 parse reliably.
   const normalized = trimmed.replace(/\.(\d{3})\d+/, ".$1");
-  const ms = Date.parse(normalized);
+  // CF times are UTC, but Date.parse treats a zoneless date-time as local.
+  const hasZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(normalized) || !normalized.includes("T");
+  const ms = Date.parse(hasZone ? normalized : `${normalized}Z`);
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -250,6 +355,8 @@ async function fetchJson(path: string): Promise<JsonObject> {
 
 async function loadDatasetAttrs(datasetName: string, baseUrl?: string): Promise<JsonObject> {
   const store = getStore(datasetName, baseUrl);
+  const consolidated = await loadConsolidatedMetadata(store);
+  if (consolidated?.entries[".zattrs"]) return consolidated.entries[".zattrs"] as JsonObject;
   const key = `${store.url}/.zattrs`;
   return cached(key, () => fetchJson(key));
 }
@@ -264,6 +371,9 @@ async function loadArrayMetadata(
   baseUrl?: string
 ): Promise<ArrayMetadata> {
   const store = getStore(datasetName, baseUrl);
+  const consolidated = await loadConsolidatedMetadata(store);
+  const entry = consolidated?.entries[`${variable}/.zarray`];
+  if (entry) return entry as ArrayMetadata;
   const key = `${store.url}/${variable}/.zarray`;
   return cached(key, () => fetchJson(key)) as Promise<ArrayMetadata>;
 }
@@ -315,6 +425,12 @@ async function buildFallbackTimeSteps(
   );
 }
 
+/** Number of time steps, from metadata alone; null if it isn't available. */
+export async function loadTimeCount(datasetName: string, baseUrl?: string): Promise<number | null> {
+  const meta = await loadArrayMetadata(datasetName, "time", baseUrl).catch(() => null);
+  return meta?.shape?.[0] ?? null;
+}
+
 export function hasArray(
   datasetName: string,
   variable: string,
@@ -325,6 +441,8 @@ export function hasArray(
   let promise = availabilityCache.get(url);
   if (!promise) {
     promise = (async () => {
+      const consolidated = await loadConsolidatedMetadata(store);
+      if (consolidated) return `${variable}/.zarray` in consolidated.entries;
       try {
         const head = await fetch(url, { method: "HEAD", cache: "no-cache" });
         if (head.ok) return true;
@@ -335,6 +453,8 @@ export function hasArray(
         const get = await fetch(url, { cache: "no-cache" });
         return get.ok;
       } catch {
+        // Unreachable, not necessarily absent — allow a later re-check.
+        availabilityCache.delete(url);
         return false;
       }
     })();
@@ -419,6 +539,16 @@ export function findNearestIndex(values: number[], target: number): number {
   return bestIndex;
 }
 
+/**
+ * Like findNearestIndex, but for longitudes: `target` may arrive on a
+ * different 360° wrap than the grid (e.g. -179.5 for a Tuvalu cell stored as
+ * 180.5), so shift it onto the grid's range before comparing.
+ */
+export function findNearestLonIndex(lonValues: number[], target: number): number {
+  const lonCenter = (lonValues[0] + lonValues[lonValues.length - 1]) / 2;
+  return findNearestIndex(lonValues, target + Math.round((lonCenter - target) / 360) * 360);
+}
+
 /* ------------------------------------------------------------------ */
 /*  Time loader                                                        */
 /* ------------------------------------------------------------------ */
@@ -483,6 +613,37 @@ export function loadModelInitTime(
 }
 
 /**
+ * `time` is stored one step per chunk, so reading it all costs a request per
+ * step. When the dataset's coverage attributes describe an evenly spaced axis,
+ * derive it from those and spot-check two real values instead. Returns null
+ * (caller reads the full array) if anything is missing or doesn't line up.
+ */
+async function deriveTimeAxis(
+  arr: Awaited<ReturnType<typeof getArray>>,
+  units: { factor: number; epochMs: number },
+  datasetName: string,
+  baseUrl?: string
+): Promise<number[] | null> {
+  const count = arr.shape[0];
+  if (count < 4 || arr.chunks[0] >= count) return null;
+
+  const attrs = await loadDatasetAttrs(datasetName, baseUrl).catch(() => null);
+  const startMs = parseIsoToMs(attrs?.time_coverage_start);
+  const endMs = parseIsoToMs(attrs?.time_coverage_end);
+  if (startMs === null || endMs === null || endMs <= startMs) return null;
+
+  const stepMs = (endMs - startMs) / (count - 1);
+  const axis = Array.from({ length: count }, (_, i) => Math.round(startMs + i * stepMs));
+
+  const samples = [1, Math.floor(count / 2)];
+  const actual = await Promise.all(samples.map((i) => arr.get([i])));
+  const matches = samples.every(
+    (i, n) => Math.abs(units.epochMs + Number(actual[n]) * units.factor - axis[i]) < 1000
+  );
+  return matches ? axis : null;
+}
+
+/**
  * Load the `time` coordinate array and convert to ISO-8601 strings.
  */
 export function loadTimeSteps(
@@ -498,6 +659,9 @@ export function loadTimeSteps(
       const attrs = await arr.attrs.asObject();
       const units: string = attrs.units ?? "hours since 2026-06-16 00:00:00";
       const { factor, epochMs } = parseTimeUnits(units);
+
+      const derived = await deriveTimeAxis(arr, { factor, epochMs }, datasetName, baseUrl);
+      if (derived) return derived.map((ms) => new Date(ms).toISOString());
 
       const raw = await arr.get(null);
       const data = raw.data as ArrayLike<number>;
@@ -519,6 +683,57 @@ export function loadTimeSteps(
 interface PointSelector {
   lon: number;
   lat: number;
+  signal?: AbortSignal;
+}
+
+// Decoded profiles/series by grid cell, so re-inspecting a point is instant.
+const pointCache = new SharedReadCache<number[]>(500, () => 1);
+
+/** Chunks requested at once per read; more would only queue in the browser. */
+const POINT_READ_CONCURRENCY = 10;
+
+/**
+ * Read every value along `axis` with the other indices fixed at `position`.
+ *
+ * Picks the values straight out of each decompressed chunk. zarr.js can do this
+ * too, but get() first splits every chunk into per-row arrays (slow enough to
+ * stall the page), and getRaw() returns wrong values when the trailing
+ * dimensions are single indices.
+ */
+async function readAlongAxis(
+  arr: Awaited<ReturnType<typeof getArray>>,
+  position: number[],
+  axis: number,
+  storeOptions: RequestInit,
+  onProgress?: (fraction: number) => void
+): Promise<number[]> {
+  const { shape, chunks } = arr;
+  const values = new Array<number>(shape[axis]).fill(NaN);
+  const chunkCount = Math.ceil(shape[axis] / chunks[axis]);
+  let next = 0;
+  let done = 0;
+
+  const readNextChunks = async () => {
+    while (next < chunkCount) {
+      const chunkIndex = next++;
+      const coords = position.map((p, d) => (d === axis ? chunkIndex : Math.floor(p / chunks[d])));
+      try {
+        const { data } = await arr.getRawChunk(coords, { storeOptions });
+        const start = chunkIndex * chunks[axis];
+        for (let i = start; i < Math.min(start + chunks[axis], shape[axis]); i++) {
+          // Row-major offset of the value within its chunk.
+          const offset = position.reduce((acc, p, d) => acc * chunks[d] + ((d === axis ? i : p) % chunks[d]), 0);
+          values[i] = data[offset];
+        }
+      } catch (err) {
+        // An absent chunk means "no data" in Zarr; leave those as NaN.
+        if (!(err instanceof KeyError)) throw err;
+      }
+      onProgress?.(++done / chunkCount);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(POINT_READ_CONCURRENCY, chunkCount) }, readNextChunks));
+  return values;
 }
 
 /**
@@ -528,7 +743,7 @@ interface PointSelector {
 export async function loadProfileAtPoint(
   datasetName: string,
   variable: string,
-  { timeIndex, lon, lat }: PointSelector & { timeIndex: number },
+  { timeIndex, lon, lat, signal }: PointSelector & { timeIndex: number },
   baseUrl?: string
 ): Promise<number[]> {
   const [arr, { lat: latValues, lon: lonValues }] = await Promise.all([
@@ -536,10 +751,14 @@ export async function loadProfileAtPoint(
     loadLatLon(datasetName, baseUrl),
   ]);
   const latIdx = findNearestIndex(latValues, lat);
-  const lonIdx = findNearestIndex(lonValues, lon);
+  const lonIdx = findNearestLonIndex(lonValues, lon);
 
-  const raw = await arr.get([timeIndex, null, latIdx, lonIdx]);
-  return Array.from(raw.data as ArrayLike<number>);
+  const key = `${getStore(datasetName, baseUrl).url}/${variable}/${timeIndex}/:/${latIdx}/${lonIdx}`;
+  return pointCache.get(
+    key,
+    (sharedSignal) => readAlongAxis(arr, [timeIndex, 0, latIdx, lonIdx], 1, { signal: sharedSignal }),
+    signal
+  );
 }
 
 /**
@@ -549,7 +768,10 @@ export async function loadProfileAtPoint(
 export async function loadTimeSeriesAtPoint(
   datasetName: string,
   variable: string,
-  { depthIndex, lon, lat }: PointSelector & { depthIndex: number },
+  { depthIndex, lon, lat, signal, onProgress }: PointSelector & {
+    depthIndex: number;
+    onProgress?: (fraction: number) => void;
+  },
   baseUrl?: string
 ): Promise<number[]> {
   const [arr, { lat: latValues, lon: lonValues }] = await Promise.all([
@@ -557,10 +779,22 @@ export async function loadTimeSeriesAtPoint(
     loadLatLon(datasetName, baseUrl),
   ]);
   const latIdx = findNearestIndex(latValues, lat);
-  const lonIdx = findNearestIndex(lonValues, lon);
+  const lonIdx = findNearestLonIndex(lonValues, lon);
 
-  const raw = await arr.get([null, depthIndex, latIdx, lonIdx]);
-  return Array.from(raw.data as ArrayLike<number>);
+  const key = `${getStore(datasetName, baseUrl).url}/${variable}/:/${depthIndex}/${latIdx}/${lonIdx}`;
+  return pointCache.get(
+    key,
+    (sharedSignal) =>
+      readAlongAxis(
+        arr,
+        [0, depthIndex, latIdx, lonIdx],
+        0,
+        // Hundreds of files: let the map and the quicker charts go first.
+        { signal: sharedSignal, priority: "low" },
+        onProgress
+      ),
+    signal
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -573,12 +807,24 @@ export interface RasterSlice {
   width: number;
 }
 
-// Playback loops back over the same handful of time steps (and the timeline
-// scrubber revisits indices too), so cache decoded slices keyed by exactly
-// what they depend on. Bounded so a long session doesn't grow unboundedly —
-// evict the oldest entry (Map preserves insertion order) once full.
-const RASTER_SLICE_CACHE_LIMIT = 80;
-const rasterSliceCache = new Map<string, Promise<RasterSlice>>();
+export interface SliceSelector {
+  timeIndex: number;
+  depthIndex: number;
+  signal?: AbortSignal;
+}
+
+// Playback and the timeline scrubber revisit the same steps, so keep decoded
+// slices — bounded by memory, since a Tuvalu slice is ~5 MB to Niue's ~1.8 MB.
+const rasterSliceCache = new SharedReadCache<RasterSlice>(256 * 1024 * 1024, (s) => s.data.byteLength);
+
+function rasterSliceKey(
+  datasetName: string,
+  variable: string,
+  { timeIndex, depthIndex }: SliceSelector,
+  baseUrl?: string
+): string {
+  return `${getStore(datasetName, baseUrl).url}/${variable}/${timeIndex}/${depthIndex}`;
+}
 
 /**
  * Read a full lat/lon grid slice of `variable` for one time step
@@ -587,42 +833,54 @@ const rasterSliceCache = new Map<string, Promise<RasterSlice>>();
 export function loadRasterSlice(
   datasetName: string,
   variable: string,
-  { timeIndex, depthIndex }: { timeIndex: number; depthIndex: number },
+  selector: SliceSelector,
   baseUrl?: string
 ): Promise<RasterSlice> {
-  const key = `${getStore(datasetName, baseUrl).url}/${variable}/${timeIndex}/${depthIndex}`;
-  const cached = rasterSliceCache.get(key);
-  if (cached) return cached;
-
-  const promise = (async () => {
+  const { timeIndex, depthIndex, signal } = selector;
+  const key = rasterSliceKey(datasetName, variable, selector, baseUrl);
+  return rasterSliceCache.get(key, async (sharedSignal) => {
     const arr = await getArray(datasetName, variable, baseUrl);
     const selection =
       arr.shape.length === 4
         ? [timeIndex, depthIndex, null, null]
         : [timeIndex, null, null];
 
-    const raw = await arr.get(selection);
+    // getRaw gives one flat array; get() would split every chunk into an array
+    // per row first, which costs more than decompressing it. (Safe for whole
+    // lat/lon slices only — see readAlongAxis.)
+    const raw = await arr.getRaw(selection, { storeOptions: { signal: sharedSignal } });
     const [height, width] = raw.shape;
-
-    // For a 2-D get(), zarr.js's NestedArray.data is an array of per-row
-    // typed arrays, not one flat array — flatten it ourselves.
-    const rows = raw.data as ArrayLike<ArrayLike<number>>;
-    const data = new Float32Array(height * width);
-    for (let row = 0; row < height; row++) {
-      data.set(rows[row], row * width);
-    }
+    const data = raw.data instanceof Float32Array ? raw.data : Float32Array.from(raw.data);
     return { data, height, width };
-  })().catch((e) => {
-    rasterSliceCache.delete(key);
-    throw e;
-  });
+  }, signal);
+}
 
-  rasterSliceCache.set(key, promise);
-  if (rasterSliceCache.size > RASTER_SLICE_CACHE_LIMIT) {
-    const oldestKey = rasterSliceCache.keys().next().value;
-    if (oldestKey !== undefined && oldestKey !== key) {
-      rasterSliceCache.delete(oldestKey);
-    }
+/**
+ * Current speed for one time step and depth. It equals hypot(u, v), so when
+ * the u/v slices are needed anyway (for the particles) or already in memory,
+ * compute it rather than downloading `current_speed` as a third variable.
+ */
+export async function loadCurrentSpeedSlice(
+  datasetName: string,
+  selector: SliceSelector,
+  componentsNeeded: boolean,
+  baseUrl?: string
+): Promise<RasterSlice> {
+  const inMemory = (variable: string) =>
+    rasterSliceCache.has(rasterSliceKey(datasetName, variable, selector, baseUrl));
+  const useComponents =
+    (componentsNeeded || (inMemory("u") && inMemory("v"))) &&
+    (await Promise.all([hasArray(datasetName, "u", baseUrl), hasArray(datasetName, "v", baseUrl)])).every(Boolean);
+
+  if (!useComponents) return loadRasterSlice(datasetName, "current_speed", selector, baseUrl);
+
+  const [u, v] = await Promise.all([
+    loadRasterSlice(datasetName, "u", selector, baseUrl),
+    loadRasterSlice(datasetName, "v", selector, baseUrl),
+  ]);
+  const data = new Float32Array(u.data.length);
+  for (let i = 0; i < data.length; i++) {
+    data[i] = Math.sqrt(u.data[i] * u.data[i] + v.data[i] * v.data[i]);
   }
-  return promise;
+  return { data, height: u.height, width: u.width };
 }

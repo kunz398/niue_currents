@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import type { DepthLevel, LayerState, ProbePoint } from "./OceanViewer";
 import DepthProfile from "./charts/DepthProfile";
 import TimeSeries from "./charts/TimeSeries";
@@ -22,6 +22,23 @@ interface Props {
 }
 
 type MobileTab = "depth" | "time" | "ts";
+
+// Tailwind's `md` breakpoint, where all three charts show side by side.
+const DESKTOP_QUERY = "(min-width: 48rem)";
+
+function subscribeToDesktop(onChange: () => void) {
+  const query = window.matchMedia(DESKTOP_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function useIsDesktop(): boolean {
+  return useSyncExternalStore(
+    subscribeToDesktop,
+    () => window.matchMedia(DESKTOP_QUERY).matches,
+    () => true
+  );
+}
 
 function formatCoord(p: ProbePoint | null): string {
   if (!p) return "";
@@ -60,6 +77,12 @@ export default function BottomPanel({
   const [editLat, setEditLat] = useState("");
   const [editLon, setEditLon] = useState("");
   const [mobileTab, setMobileTab] = useState<MobileTab>("depth");
+
+  // Charts fetch whenever they have a point, so only give it to the ones on
+  // screen; a hidden chart loads once its tab is opened.
+  const isDesktop = useIsDesktop();
+  const pointFor = (tab: MobileTab) =>
+    isDesktop || (mobileOpen && mobileTab === tab) ? probePoint : null;
 
   const startEditing = () => {
     const base = hoverPoint ?? probePoint;
@@ -257,7 +280,7 @@ export default function BottomPanel({
             </div>
             <div className="flex-1 min-h-0 overflow-hidden">
               <DepthProfile
-                probePoint={probePoint}
+                probePoint={pointFor("depth")}
                 currentTime={currentTime}
                 layer={layer}
                 label={label}
@@ -280,7 +303,7 @@ export default function BottomPanel({
             </div>
             <div className="flex-1 min-h-0 overflow-hidden">
               <TimeSeries
-                probePoint={probePoint}
+                probePoint={pointFor("time")}
                 depth={depth}
                 availableTimes={availableTimes}
                 layer={layer}
@@ -301,7 +324,7 @@ export default function BottomPanel({
               <p className="text-xs font-medium text-slate-300">Water mass · all depths</p>
             </div>
             <div className="flex-1 min-h-0 overflow-hidden">
-              <TSDiagram probePoint={probePoint} currentTime={currentTime} datasetName={datasetName} />
+              <TSDiagram probePoint={pointFor("ts")} currentTime={currentTime} datasetName={datasetName} />
             </div>
           </div>
         </div>
