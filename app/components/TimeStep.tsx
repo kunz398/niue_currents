@@ -313,6 +313,12 @@ export default function TimeStep({ timeIndex, availableTimes, depth, disableDept
     };
   }, [getFrac]);
 
+  function togglePlay() {
+    // From the last step, replay this depth rather than skipping to the next.
+    if (!playing && total > 1 && timeIndex >= total - 1) onTimeIndexChange(0);
+    setPlaying((p) => !p);
+  }
+
   const skipAmt = Math.max(1, Math.floor(total / 16));
   function skipBack() { onTimeIndexChange(Math.max(0, timeIndex - skipAmt)); }
   function skipFwd()  { onTimeIndexChange(Math.min(total - 1, timeIndex + skipAmt)); }
@@ -428,7 +434,7 @@ export default function TimeStep({ timeIndex, availableTimes, depth, disableDept
 
         {/* Play / Pause */}
         <button
-          onClick={() => setPlaying(p => !p)}
+          onClick={togglePlay}
           aria-label={playing ? "Pause" : "Play"}
           aria-pressed={playing}
           style={{ ...chipBtn, width: 28, height: 28, background: "rgba(125,211,252,0.18)" }}

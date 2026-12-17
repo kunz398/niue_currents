@@ -8,7 +8,7 @@ import ControlBar from "./ControlBar";
 import LayersPanel from "./LayersPanel";
 import BottomPanel from "./BottomPanel";
 import { getFrameKey } from "../lib/frameKey";
-import { LAYER_VARIABLES, preloadInitialFrame, preloadLayer } from "../lib/layerFrames";
+import { LAYER_VARIABLES, getInitialTimeIndex, preloadInitialFrame, preloadLayer } from "../lib/layerFrames";
 import { hasArray } from "../lib/zarrLoader";
 import { ZARR_BASE_URL } from "../lib/layers.config";
 
@@ -128,7 +128,7 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
 
       const previousTime = s.availableTimes[s.timeIndex];
       const preservedIndex = previousTime ? all.indexOf(previousTime) : -1;
-      const nextIndex = preservedIndex >= 0 ? preservedIndex : Math.max(0, all.length - 1);
+      const nextIndex = preservedIndex >= 0 ? preservedIndex : getInitialTimeIndex(all);
 
       return {
         ...s,
@@ -240,7 +240,7 @@ export default function OceanViewer({ title, datasetName, initialView, disabledL
     return () => controller.abort();
   }, [activeDatasetName]);
 
-  // Not every location's dataset includes sea surface height (Niue's doesn't),
+  // A location's dataset may not include sea surface height,
   // so its button only appears once the dataset is known to have it.
   const [seaSurfaceHeightDataset, setSeaSurfaceHeightDataset] = useState<string | null>(null);
   useEffect(() => {

@@ -425,12 +425,6 @@ async function buildFallbackTimeSteps(
   );
 }
 
-/** Number of time steps, from metadata alone; null if it isn't available. */
-export async function loadTimeCount(datasetName: string, baseUrl?: string): Promise<number | null> {
-  const meta = await loadArrayMetadata(datasetName, "time", baseUrl).catch(() => null);
-  return meta?.shape?.[0] ?? null;
-}
-
 export function hasArray(
   datasetName: string,
   variable: string,

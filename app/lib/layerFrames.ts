@@ -6,7 +6,6 @@ import {
   loadDepthLevels,
   loadLatLon,
   loadRasterSlice,
-  loadTimeCount,
   loadTimeSteps,
   type RasterSlice,
   type SliceSelector,
@@ -35,24 +34,31 @@ export function loadLayerFrame(
 }
 
 /**
+ * Time step the viewer opens on: the one nearest to now, or the last one if
+ * the forecast has already ended.
+ */
+export function getInitialTimeIndex(times: string[]): number {
+  return findNearestIndex(times.map((t) => Date.parse(t)), Date.now());
+}
+
+/**
  * Warm the cache with everything the first frame needs. Called before the map
  * bundle has even downloaded, and fetches the frame alongside the coordinates
- * rather than after them. Assumes the viewer's defaults (last time step, first
- * depth level); if those ever change the only cost is a wasted fetch.
+ * rather than after them. Assumes the viewer's defaults (time step nearest now,
+ * first depth level); if those ever change the only cost is a wasted fetch.
  */
 export async function preloadInitialFrame(
   datasetName: string,
   layer: LayerKey,
   signal: AbortSignal
 ): Promise<void> {
-  const count = await loadTimeCount(datasetName);
-  if (signal.aborted || !count) return;
-  await Promise.all([
-    loadDepthLevels(datasetName),
-    loadTimeSteps(datasetName),
-    loadLatLon(datasetName),
-    loadLayerFrame(datasetName, layer, { timeIndex: count - 1, depthIndex: 0, signal }, true),
-  ]);
+  const loadFrame = async () => {
+    const times = await loadTimeSteps(datasetName);
+    if (signal.aborted || times.length === 0) return;
+    const timeIndex = getInitialTimeIndex(times);
+    await loadLayerFrame(datasetName, layer, { timeIndex, depthIndex: 0, signal }, true);
+  };
+  await Promise.all([loadDepthLevels(datasetName), loadLatLon(datasetName), loadFrame()]);
 }
 
 /** Warm the cache with a layer the user looks about to select. */
